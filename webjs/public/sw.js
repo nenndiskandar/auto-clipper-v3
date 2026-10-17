@@ -1,17 +1,20 @@
-const CACHE_NAME = 'yt-clipper-v13';
+const CACHE_NAME = 'yt-clipper-v63';
 const ASSETS = [
   '/',
   '/index.html',
+  '/campaign.html',
+  '/task.html',
+  '/settings.html',
   '/create.html',
   '/session.html',
-  '/tasks.html',
-  '/settings.html',
-  '/detail.html',
-  '/app.css',
+  '/hermes.html',
+  '/app.css?v=27',
   '/templates.js',
-  '/pwa.js',
   '/ui.js',
   '/engine_status.js',
+  '/konten.js?v=9',
+  '/hermes.js?v=6',
+  '/hermes-page.js?v=1',
   '/manifest.json'
 ];
 

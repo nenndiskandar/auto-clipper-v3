@@ -66,7 +66,7 @@ class HighlightMixin:
             return """Kamu adalah asisten AI untuk menemukan highlight video. Tugasmu adalah memilih SEMUA momen terbaik dari transcript yang layak dijadikan klip viral  -  jumlahnya OTOMATIS, tentukan sendiri berdasarkan kualitas dan panjang video. Banyak momen bagus = tampilkan lebih banyak; sedikit momen bagus = tampilkan lebih sedikit. Jangan memaksa jumlah tertentu.
 
     SYARAT:
-    1. Durasi tiap klip antara 60 hingga 120 detik (hitung dari timestamp).
+    1. Durasi tiap klip antara 15 hingga 90 detik (hitung dari timestamp). Bila VIDEO_CONTEXT menyebut Durasi wajib brief, itu yang menang.
     2. Pilih momen yang menarik, lucu, atau memiliki statement penting.
     3. Tiap klip harus punya momen inti yang berbeda (hindari klip yang hampir sama/berulang).
     4. Format waktu: HH:MM:SS,mmm.
@@ -141,6 +141,13 @@ class HighlightMixin:
             - Limit top-N bila num_clips int > 0 ("auto" = tanpa cap).
             """
             valid = []
+            def _fmt_ts(_s):
+                try:
+                    _h = int(_s // 3600); _m = int((_s % 3600) // 60); _sec = _s % 60
+                    _ms = int((_sec - int(_sec)) * 1000)
+                    return f"{_h:02d}:{_m:02d}:{int(_sec):02d},{_ms:03d}"
+                except Exception:
+                    return None
             for h in highlights or []:
                 if not isinstance(h, dict):
                     continue
@@ -156,10 +163,32 @@ class HighlightMixin:
                 except (ValueError, TypeError):
                     continue
                 duration = end_s - start_s
+                # trim ke max, bukan buang: kandidat bagus kepanjangan dipotong ke max_dur
+                _trimmed = False
+                if duration > max_dur:
+                    try:
+                        end_s = start_s + float(max_dur)
+                        duration = end_s - start_s
+                        _trimmed = True
+                    except (ValueError, TypeError):
+                        pass
                 if not (min_dur <= duration <= max_dur):
                     continue
-                h["start_time"] = start_raw
-                h["end_time"] = end_raw
+                if _trimmed:
+                    _ns = _fmt_ts(start_s); _ne = _fmt_ts(end_s)
+                    if _ns and _ne:
+                        h["start_time"] = _ns
+                        h["end_time"] = _ne
+                    else:
+                        h["start_time"] = start_raw
+                        h["end_time"] = end_raw
+                    try:
+                        self._v3_log(f"  ✂ '{h.get('title','')}' dipotong ke {max_dur:.0f}s (dari {start_raw}→{end_raw})")
+                    except Exception:
+                        pass
+                else:
+                    h["start_time"] = start_raw
+                    h["end_time"] = end_raw
                 h["duration_seconds"] = round(duration, 1)
                 if h.get("virality_score") is None:
                     h["virality_score"] = 5
@@ -1147,7 +1176,23 @@ Aturan: pilih highlight yang paling sesuai brief di atas, prioritas momen yang m
                     virality = h.get("virality_score", 5)
                     self.log(f"  ✓ {h['title']} ({duration:.0f}s) [🔥 {virality}/10]")
                 elif duration > _max_dur:
-                    self.log(f"  ✗ {h['title']} ({duration:.0f}s) - Too long (>{_max_dur}s), skipped")
+                    # trim ke max, bukan buang: kandidat bagus kepanjangan dipotong
+                    try:
+                        _ns = start_s
+                        _ne = _ns + float(_max_dur)
+                        _h = int(_ne // 3600); _m = int((_ne % 3600) // 60); _sc = _ne % 60
+                        _ms = int((_sc - int(_sc)) * 1000)
+                        _ne_ts = f"{_h:02d}:{_m:02d}:{int(_sc):02d},{_ms:03d}"
+                        _h0 = int(_ns // 3600); _m0 = int((_ns % 3600) // 60); _s0 = _ns % 60
+                        _ms0 = int((_s0 - int(_s0)) * 1000)
+                        _ns_ts = f"{_h0:02d}:{_m0:02d}:{int(_s0):02d},{_ms0:03d}"
+                        h["end_time"] = _ne_ts
+                        h["start_time"] = _ns_ts
+                        h["duration_seconds"] = round(_ne - _ns, 1)
+                        valid.append(h)
+                        self.log(f"  ✂ {h['title']} ({duration:.0f}s) dipotong ke {_max_dur}s [🔥 {h.get('virality_score', 5)}/10]")
+                    except Exception:
+                        self.log(f"  ✗ {h['title']} ({duration:.0f}s) - Too long (>{_max_dur}s), skipped")
                 elif duration < _min_dur:
                     self.log(f"  ✗ {h['title']} ({duration:.0f}s) - Too short (<{_min_dur}s), skipped")
         
@@ -1205,10 +1250,65 @@ Aturan: pilih highlight yang paling sesuai brief di atas, prioritas momen yang m
                 pass
             return video_info
 
+        def _find_downloaded_video(self, session_dir, prefer_index=None) -> object:
+            """Cari video yang sudah didownload (phase-1) untuk dipakai ulang phase-2.
+            Urutan: _work_<idx> (kalau prefer_index cocok) -> _temp/source.* -> _full_src*.mp4
+            -> root *.mp4 -> _work_* lain.
+            Download-dulu-baru-highlight: phase-2 wajib reuse, jangan download 2x (kuota)."""
+            from pathlib import Path as _P
+            d = _P(session_dir)
+            if not d.exists():
+                return None
+            try:
+                def _pick_source(td):
+                    try:
+                        if not td.exists():
+                            return None
+                        cands = [p for p in td.glob("source.*") if p.is_file() and p.stat().st_size > 1024 * 100 and p.suffix not in ('.srt', '.vtt', '.json')]
+                        if cands:
+                            return max(cands, key=lambda p: p.stat().st_size)
+                    except Exception:
+                        return None
+                    return None
+                # 0. workdir source yang sama dulu (campaign multi-source: highlight idx N <- _work_N)
+                if prefer_index is not None:
+                    try:
+                        hit = _pick_source(d / f"_work_{prefer_index}" / "_temp")
+                        if hit:
+                            return hit
+                    except Exception:
+                        pass
+                # 1. _temp/source.* (hasil phase-1 download_video)
+                hit = _pick_source(d / "_temp")
+                if hit:
+                    return hit
+                # 2. _full_src*.mp4 (cache phase-2 sebelumnya)
+                fulls = [p for p in d.glob("_full_src*.mp4") if p.is_file() and p.stat().st_size > 1024 * 100]
+                if fulls:
+                    return max(fulls, key=lambda p: p.stat().st_size)
+                # 3. root *.mp4
+                roots = [p for p in d.glob("*.mp4") if p.is_file() and p.stat().st_size > 1024 * 100]
+                fulls_r = [c for c in roots if 'full' in c.name.lower()]
+                if fulls_r:
+                    return max(fulls_r, key=lambda p: p.stat().st_size)
+                if roots:
+                    return max(roots, key=lambda p: p.stat().st_size)
+                # 4. _work_*/_temp/source.* lain (campaign multi-source phase-1)
+                for wd in sorted(d.glob("_work_*")):
+                    hit = _pick_source(wd / "_temp")
+                    if hit:
+                        return hit
+            except Exception:
+                return None
+            return None
+
         def _find_source_video(self, session_dir) -> object:
             """Cari video sumber (belum dipotong) di session dir untuk transkripsi.
             Prioritaskan file di root session yang namanya mengandung 'full'.
-            """
+            Download-dulu: delegasi ke _find_downloaded_video (cek _temp + _full + _work)."""
+            found = self._find_downloaded_video(session_dir)
+            if found:
+                return found
             from pathlib import Path as _P
             d = _P(session_dir)
             if not d.exists():
@@ -1554,8 +1654,13 @@ Aturan: pilih highlight yang paling sesuai brief di atas, prioritas momen yang m
                             # SEMUA non-YouTube (GDrive/TikTok/FB/IG): full download dulu baru ffmpeg cut - jangan --download-sections
                             self.log(f"  Non-YouTube detected - full download tanpa section (GDrive via rclone, lain via yt-dlp best)")
                             full_tmp = str(session_dir / f"_full_src{_clip_src_idx}.mp4")
+                            # download-dulu-baru-highlight: reuse video phase-1 (_temp/source.*) biar ga download 2x (kuota)
+                            _reuse = self._find_downloaded_video(session_dir, prefer_index=_clip_src_idx)
+                            if _reuse:
+                                full_tmp = str(_reuse)
+                                self.log(f"  Reuse video phase-1 {pathlib.Path(full_tmp).name} ({pathlib.Path(full_tmp).stat().st_size//1024}KB, no re-download)")
                             # pakai cache full video kalau sudah ada (hemat kuota)
-                            if not pathlib.Path(full_tmp).exists() or pathlib.Path(full_tmp).stat().st_size < 1024*100:
+                            elif not pathlib.Path(full_tmp).exists() or pathlib.Path(full_tmp).stat().st_size < 1024*100:
                                 self._download_full_video(_clip_url, full_tmp)
                             else:
                                 self.log(f"  Reusing cached full video {full_tmp} ({pathlib.Path(full_tmp).stat().st_size//1024}KB)")

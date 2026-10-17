@@ -1,30 +1,46 @@
-/* Auto Clipper — portal-dark, dark-only (Iskan Portal palette) */
+/* Auto Clipper, portal-dark, dark-only (Iskan Portal palette) */
 :root {
   --font-body: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-heading: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --bg-page: #09090b;
-  --bg-surface: #18181b;
-  --bg-surface-2: #1f1f23;
-  --bg-inset: #0c0c0e;
-  --border: #27272a;
-  --border-hover: #3f3f46;
-  --text-primary: #f4f4f5;
-  --text-secondary: #a1a1aa;
-  --text-muted: #a1a1aa;
-  --accent: #14b8a6;
-  --accent-hover: #0f766e;
-  --accent-text: #09090b;
-  --accent-bg-subtle: rgba(20, 184, 166, 0.1);
-  --selection-bg: #14b8a6;
-  --selection-text: #09090b;
-  --focus-ring: #14b8a6;
-  --scrollbar-track: #09090b;
-  --scrollbar-thumb: #27272a;
-  --scrollbar-thumb-hover: #3f3f46;
-  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.3);
-  --shadow-modal: 0 20px 40px rgba(0, 0, 0, 0.5);
+  --bg-page: #000000;
+  --bg-surface: #141414;
+  --bg-surface-2: #1E1E1E;
+  --bg-inset: #0A0A0A;
+  --border: #2A2A2A;
+  --border-hover: #3F3F46;
+  --text-primary: #FFFFFF;
+  --text-secondary: #D4D4D8;
+  --text-muted: #9B9B9B;
+  --accent: #FFFFFF;
+  --accent-hover: #E7E7E7;
+  --accent-text: #000000;
+  --accent-bg-subtle: rgba(255,255,255,0.08);
+  --selection-bg: #FFFFFF;
+  --selection-text: #000000;
+  --focus-ring: #FFFFFF;
+  --scrollbar-track: #000000;
+  --scrollbar-thumb: #2E2E2E;
+  --scrollbar-thumb-hover: #3F3F46;
+  --shadow-card: 0 1px 2px rgba(0,0,0,.5);
+  --shadow-modal: 0 20px 45px rgba(0,0,0,.7);
+  /* Radius sistem: konsisten 2-4px, alasan R-11 (bukan pill semua elemen).
+     rounded-lg -> 4px, rounded-md/rounded -> 2px, rounded-xl -> 4px (turun dari 12px).
+     rounded-full tersisa hanya untuk dot status, avatar, indikator. */
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 20px;
+  --score: #C8FF2E;
 }
+
+/* Radius Opus: CTA/input/chip pill, kartu 12px, demo 20px, dot/avatar bulat. */
+.rounded-xl { border-radius: 20px !important; }
+.rounded-lg { border-radius: 12px !important; }
+.rounded-md, .rounded { border-radius: 8px !important; }
+button.rounded-full, a.rounded-full, .chip.rounded-full, .pill { border-radius: 999px !important; }
+span[class*="rounded-full"].w-2, span[class*="rounded-full"].w-2\.5,
+span[class*="rounded-full"].w-3, span[class*="rounded-full"].w-3\.5,
+img.rounded-full, .avatar.rounded-full { border-radius: 9999px !important; }
 
 /* ── Base ── */
 html { -webkit-text-size-adjust: 100%; }
@@ -41,7 +57,7 @@ h1, h2, h3, h4, h5, h6, .font-heading { font-family: var(--font-heading); }
 /* ── Scrollbar ── */
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: var(--scrollbar-track); }
-::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 4px; }
+::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 6px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); }
 .no-scrollbar::-webkit-scrollbar { display: none; }
 .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
@@ -96,13 +112,14 @@ h1, h2, h3, h4, h5, h6, .font-heading { font-family: var(--font-heading); }
 body > aside, body > main, main,
 body > div.flex-1, #portal-main { position: relative; z-index: 1; }
 .portal-off .portal-bg { display: none; }
+.portal-bg { display: none !important; }
 
 /* ── Portal sidebar: collapse 240 -> 64, mobile drawer 280 ── */
 #portal-sidebar {
   width: 240px; min-width: 240px;
   transition: width 0.28s ease, transform 0.28s ease;
-  background-color: rgba(24, 24, 27, 0.6);
-  backdrop-filter: blur(8px);
+  background-color: #000000;
+  backdrop-filter: none;
   -webkit-backdrop-filter: blur(8px);
   border-color: var(--border);
 }
@@ -136,7 +153,7 @@ body > div.flex-1, #portal-main { position: relative; z-index: 1; }
 
 
 /* ── Shared bg / text / border overrides via vars ── */
-.bg-\[\#09090b\],
+.bg-\[\#000000\],
 .bg-\[\#0c0c0e\] { background-color: var(--bg-inset) !important; }
 .border-zinc-800,
 .border-zinc-800\/80,
@@ -158,7 +175,7 @@ body > div.flex-1, #portal-main { position: relative; z-index: 1; }
 .bg-zinc-900\/50,
 .bg-zinc-900\/80,
 .bg-zinc-900\/40,
-.bg-zinc-900\/30 { background-color: rgba(24, 24, 27, 0.4) !important; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+.bg-zinc-900\/30 { background-color: #000000 !important; }
 
 /* ── Inputs ── */
 input[type="text"],
@@ -201,33 +218,33 @@ nav a[data-active="true"] {
 
 /* ── Cards ── */
 .card-panel {
-  background-color: rgba(24, 24, 27, 0.4);
-  backdrop-filter: blur(8px);
+  background-color: #000000;
+  backdrop-filter: none;
   -webkit-backdrop-filter: blur(8px);
   border: 1px solid var(--border);
-  border-radius: 0.75rem;
+  border-radius: var(--radius-md);
   box-shadow: var(--shadow-card);
   transition: border-color 0.2s ease;
 }
 .card-panel-hover:hover { border-color: var(--accent); }
 /* ── Campaign cards (portal parity: bg-surface/40) ── */
 .tk-card {
-  background-color: rgba(24, 24, 27, 0.4) !important;
+  background-color: #141414 !important;
   border-color: var(--border) !important;
 }
 .tk-card.featured {
-  background-color: rgba(20, 184, 166, 0.1) !important;
+  background-color: rgba(255,255,255,0.06) !important;
   border-color: var(--accent) !important;
 }
 /* ── Arbitrary surface utils (26+29 pakai, samakan portal: transparan) ── */
-.bg-\[var\(--bg-surface\)\] { background-color: rgba(24, 24, 27, 0.4) !important; }
-.bg-\[var\(--bg-surface-2\)\] { background-color: rgba(24, 24, 27, 0.3) !important; }
+.bg-\[var\(--bg-surface\)\] { background-color: #141414 !important; }
+.bg-\[var\(--bg-surface-2\)\] { background-color: #1E1E1E !important; }
 
 /* ── Template button & card ── */
 .tpl-btn,
 .tpl-card {
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-sm);
   padding: 0.5rem 0.75rem;
   min-height: 44px;
   cursor: pointer;
@@ -259,7 +276,7 @@ pre.log {
   max-height: 35vh;
   overflow-y: auto;
   white-space: pre-wrap;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   padding: 0.75rem;
 }
@@ -277,7 +294,7 @@ pre.log {
 .toast {
   min-height: 44px;
   padding: 0.75rem 1rem;
-  border-radius: 0.75rem;
+  border-radius: var(--radius-md);
   font-size: 0.8rem;
   font-weight: 500;
   color: var(--text-primary);
@@ -309,13 +326,13 @@ pre.log {
   display: none;
   align-items: center; justify-content: center;
   padding: 1rem;
-  background: rgba(0, 0, 0, 0.7);
+  background: rgba(0,0,0,0.7);
 }
 .confirm-modal.open { display: flex; }
 .confirm-box {
   background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-radius: 0.75rem;
+  border-radius: var(--radius-md);
   padding: 1.25rem;
   width: 100%;
   max-width: 26rem;
@@ -342,7 +359,7 @@ pre.log {
 .btn-confirm {
   min-height: 44px;
   padding: 0.5rem 1.25rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-sm);
   font-weight: 700;
   font-size: 0.8rem;
   background: var(--accent);
@@ -355,10 +372,10 @@ pre.log {
 .btn-cancel {
   min-height: 44px;
   padding: 0.5rem 1.25rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-sm);
   font-weight: 500;
   font-size: 0.8rem;
-  background: var(--bg-surface-2);
+  background: #2A2A2A;
   color: var(--text-secondary);
   border: 1px solid var(--border);
   cursor: pointer;
@@ -379,7 +396,7 @@ pre.log {
 .disk-bar {
   height: 6px;
   border-radius: 9999px;
-  background: var(--bg-surface-2);
+  background: #2A2A2A;
   overflow: hidden;
 }
 .disk-fill {
@@ -405,4 +422,376 @@ pre.log {
 .hover\:bg-zinc-800:hover,
 .hover\:bg-zinc-800\/40:hover,
 .hover\:bg-zinc-700:hover,
-.hover\:bg-zinc-900:hover { background-color: rgba(24, 24, 27, 0.4) !important; }
+.hover\:bg-zinc-900:hover { background-color: #141414 !important; }
+
+/* Opus layer: nav aktif putih, CTA putih pill, skor lime. */
+.sidebar-nav-btn[aria-selected="true"] { background-color: rgba(255,255,255,0.06) !important; color: #FFFFFF !important; border-color: transparent !important; box-shadow: none !important; }
+.sidebar-nav-btn[aria-selected="false"] { color: #9B9B9B !important; }
+.sidebar-nav-btn[aria-selected="false"]:hover { background-color: #1E1E1E !important; color: #FFFFFF !important; }
+button.bg-accent, a.bg-accent, .bg-accent { background-color: #FFFFFF !important; color: #000000 !important; }
+button.bg-accent:hover, a.bg-accent:hover { background-color: #E7E7E7 !important; }
+.chip { border-radius: 999px !important; }
+#wUrl, #tkSearch { border-radius: 999px !important; }
+#d_viral .text-amber-400, .tk-card .text-amber-400 { color: #C8FF2E !important; }
+.chip.active { background: #FFFFFF !important; border-color: #FFFFFF !important; color: #000000 !important; }
+table thead tr { background: #141414 !important; }
+pre.log { background: #000000 !important; color: #E4E4E7 !important; }
+input[type="text"],input[type="password"],input[type="url"],input[type="number"],select,textarea { background-color: #2B2B2B !important; border-color: #3A3A3A !important; color: #FFFFFF !important; }
+.disk-fill { background: #FFFFFF !important; }
+
+/* Opus shell: page/sidebar hitam, token terang dipetakan gelap. Attribute selector biar state dense tetap jalan. */
+html, body { background-color: #000000 !important; color: #FFFFFF !important; }
+#portal-sidebar { background-color: #000000 !important; border-color: #1F1F1F !important; }
+[class*="bg-[#F6F6F9]"] { background-color: #000000 !important; }
+[class*="bg-[#F4F4F6]"] { background-color: #141414 !important; }
+[class*="bg-[#F1F1F4]"] { background-color: #1E1E1E !important; }
+[class*="bg-[#EFEFEF]"] { background-color: #0A0A0A !important; }
+[class*="bg-[#E4E4E7]"] { background-color: #2A2A2A !important; }
+[class*="bg-white"] { background-color: #141414 !important; }
+button.bg-white, a.bg-white { background-color: #FFFFFF !important; color: #000000 !important; }
+[class*="text-[#141417]"] { color: #FFFFFF !important; }
+[class*="text-[#3F3F46]"] { color: #D4D4D8 !important; }
+[class*="text-[#71717A]"] { color: #9B9B9B !important; }
+[class*="border-[#E7E7EC]"] { border-color: #2A2A2A !important; }
+[class*="border-[#D4D4DA]"] { border-color: #3F3F46 !important; }
+[class*="bg-[#7C3AED]"] { background-color: #FFFFFF !important; color: #000000 !important; }
+[class*="text-[#7C3AED]"] { color: #FFFFFF !important; }
+[class*="border-[#7C3AED]"] { border-color: #FFFFFF !important; }
+button.rounded, a.rounded, button.rounded-md, a.rounded-md, button.rounded-lg, a.rounded-lg { border-radius: 999px !important; }
+input.rounded-md, input.rounded-lg, input.rounded, select.rounded-md, select.rounded-lg, textarea.rounded-md, textarea.rounded-lg { border-radius: 999px !important; }
+
+/* ── Tombol global ala YouTube web desktop (ref: action bar dark, pil 36px) ── */
+/* R-31: user minta tombol clipper = tombol YouTube desktop (pil 36px, chip #272727, primer putih, hover #3D3D3D). */
+/* R-11/R-30 override atas permintaan eksplisit: semua tombol aksi berbentuk pil ala YouTube. Kartu tetap 4/12/20px, dot/avatar bulat, jadi radius masih berhierarki. */
+/* R-25: putih di #272727 kontras sekitar 12:1, hitam di putih 19:1. R-06: font ikut stack body (ada Roboto), 14px/500. MOTION 1: hover/active hanya ganti background. */
+:root {
+  --yt-chip: #272727;
+  --yt-chip-hover: #3D3D3D;
+  --yt-chip-active: #535353;
+  --yt-divider: rgba(255,255,255,0.2);
+  --yt-cta: #FFFFFF;
+  --yt-cta-hover: #D9D9D9;
+  --yt-cta-active: #C7C7C7;
+}
+
+/* Primer putih (pasangan Subscribe): CTA utama, 36px pil, teks hitam 14px/500. */
+.btn-confirm,
+#procBtn,
+#btn-login.btn-grad,
+button.bg-accent, a.bg-accent,
+button[class*="bg-[var(--accent)]"], a[class*="bg-[var(--accent)]"],
+button[class*="bg-[#7C3AED]"],
+button[onclick*="switchToTab('create')"],
+button[onclick*="clearFilters(); clearSearch(); loadTernakKlip(1)"] {
+  height: 36px !important; min-height: 36px !important;
+  padding: 0 16px !important; border-radius: 999px !important;
+  background: var(--yt-cta) !important; color: #000000 !important;
+  border: none !important; box-shadow: none !important; text-decoration: none !important;
+  font-size: 14px !important; font-weight: 500 !important; letter-spacing: 0.25px !important;
+  display: inline-flex !important; align-items: center !important; justify-content: center !important;
+  gap: 6px !important; white-space: nowrap !important; cursor: pointer !important;
+  transition: background 0.15s ease !important;
+}
+.btn-confirm:hover, #procBtn:hover, #btn-login.btn-grad:hover,
+button.bg-accent:hover, a.bg-accent:hover,
+button[class*="bg-[var(--accent)]"]:hover, a[class*="bg-[var(--accent)]"]:hover,
+button[class*="bg-[#7C3AED]"]:hover,
+button[onclick*="switchToTab('create')"]:hover,
+button[onclick*="clearFilters(); clearSearch(); loadTernakKlip(1)"]:hover,
+main button.bg-accent:hover, main a.bg-accent:hover,
+main button[class*="bg-[var(--accent)]"]:hover, main a[class*="bg-[var(--accent)]"]:hover { background: var(--yt-cta-hover) !important; }
+.btn-confirm:active, #procBtn:active, #btn-login.btn-grad:active,
+button.bg-accent:active, a.bg-accent:active,
+button[class*="bg-[var(--accent)]"]:active, a[class*="bg-[var(--accent)]"]:active,
+button[class*="bg-[#7C3AED]"]:active,
+button[onclick*="switchToTab('create')"]:active,
+button[onclick*="clearFilters(); clearSearch(); loadTernakKlip(1)"]:active,
+main button.bg-accent:active, main button[class*="bg-[var(--accent)]"]:active { background: var(--yt-cta-active) !important; }
+#btn-login.btn-grad { animation: none !important; text-shadow: none !important; }
+
+/* Sekunder gelap (pasangan Gabung/Bagikan): pil #272727, teks putih. */
+.btn-cancel,
+.tpl-btn,
+#prevPage, #nextPage,
+button[onclick="loadTernakKlip(TERNK_META.page||1)"],
+button[onclick="scanGlobalReco()"],
+button[onclick*="doRegenerate"],
+button[class*="bg-[#1E1E1E]"] {
+  height: 36px !important; min-height: 36px !important;
+  padding: 0 16px !important; border-radius: 999px !important;
+  background: var(--yt-chip) !important; color: #FFFFFF !important;
+  border: none !important; box-shadow: none !important;
+  font-size: 14px !important; font-weight: 500 !important; letter-spacing: 0.25px !important;
+  display: inline-flex !important; align-items: center !important; justify-content: center !important;
+  gap: 6px !important; white-space: nowrap !important; cursor: pointer !important;
+  transition: background 0.15s ease !important;
+}
+.btn-cancel:hover, .tpl-btn:hover, #prevPage:hover, #nextPage:hover,
+button[onclick="loadTernakKlip(TERNK_META.page||1)"]:hover,
+button[onclick="scanGlobalReco()"]:hover,
+button[onclick*="doRegenerate"]:hover,
+button[class*="bg-[#1E1E1E]"]:hover { background: var(--yt-chip-hover) !important; color: #FFFFFF !important; }
+.btn-cancel:active, .tpl-btn:active, #prevPage:active, #nextPage:active,
+button[onclick="loadTernakKlip(TERNK_META.page||1)"]:active,
+button[onclick="scanGlobalReco()"]:active,
+button[onclick*="doRegenerate"]:active,
+button[class*="bg-[#1E1E1E]"]:active { background: var(--yt-chip-active) !important; }
+
+/* Partai ikon di dalam pil: padding kiri 12px + glyph 18px biar seimbang. */
+button[onclick*="switchToTab('create')"]:has(> svg),
+button[onclick="loadTernakKlip(TERNK_META.page||1)"]:has(> i),
+button[onclick="bulkDelete()"]:has(> i),
+button[onclick*="doRegenerate"]:has(> i),
+.chip:has(> i) { padding: 0 16px 0 12px !important; }
+.chip > i.bi { font-size: 15px !important; line-height: 1 !important; }
+button[onclick="loadTernakKlip(TERNK_META.page||1)"] > i.bi,
+button[onclick="bulkDelete()"] > i.bi,
+button[onclick*="doRegenerate"] > i.bi { font-size: 18px !important; line-height: 1 !important; }
+
+/* Hapus (fungsional): merah dipertahankan sebagai sinyal, bentuk pil ikut bahasa. */
+button[onclick="bulkDelete()"] {
+  height: 36px !important; min-height: 36px !important;
+  padding: 0 16px !important; border-radius: 999px !important;
+  background: #E11D48 !important; color: #FFFFFF !important;
+  border: none !important; box-shadow: none !important;
+  font-size: 14px !important; font-weight: 500 !important; letter-spacing: 0.25px !important;
+  display: inline-flex !important; align-items: center !important; justify-content: center !important;
+  gap: 6px !important; white-space: nowrap !important; cursor: pointer !important;
+  transition: background 0.15s ease !important;
+}
+button[onclick="bulkDelete()"]:hover { background: #F43F5E !important; }
+button[onclick="bulkDelete()"]:active { background: #BE123C !important; }
+
+/* Filter chip (baris Semua/Akumulasi/...): pil 32px, aktif putih/hitam. */
+.chip {
+  height: 32px !important; min-height: 32px !important;
+  padding: 0 12px !important; border-radius: 999px !important;
+  background: var(--yt-chip) !important; color: #FFFFFF !important;
+  border: 1px solid transparent !important; box-shadow: none !important;
+  font-size: 14px !important; font-weight: 500 !important; letter-spacing: 0.25px !important;
+  display: inline-flex !important; align-items: center !important;
+  gap: 6px !important; white-space: nowrap !important; cursor: pointer !important;
+  transition: background 0.15s ease !important;
+}
+.chip:hover { background: var(--yt-chip-hover) !important; color: #FFFFFF !important; border-color: transparent !important; }
+.chip.active { background: var(--yt-cta) !important; color: #000000 !important; border-color: transparent !important; }
+.chip.active:hover { background: var(--yt-cta-hover) !important; }
+
+/* Segmented grid/list (pasangan Like/Dislike): satu pil, dua zona, divider 1px. */
+div:has(> #btnGrid) { border-radius: 999px !important; border-color: transparent !important; background: var(--yt-chip) !important; overflow: hidden !important; }
+#btnGrid, #btnList {
+  height: 36px !important; min-height: 36px !important;
+  width: 36px !important; min-width: 36px !important; padding: 0 !important;
+  border: none !important; box-shadow: none !important;
+  display: inline-flex !important; align-items: center !important; justify-content: center !important;
+  font-size: 16px !important; cursor: pointer !important;
+  transition: background 0.15s ease !important;
+}
+#btnGrid { border-radius: 999px 0 0 999px !important; }
+#btnList { border-radius: 0 999px 999px 0 !important; border-left: 1px solid var(--yt-divider) !important; }
+#btnGrid[class*="accent"], #btnList[class*="accent"] { background: var(--yt-cta) !important; color: #000000 !important; }
+#btnGrid[class*="bg-white"], #btnList[class*="bg-white"] { background: transparent !important; color: #FFFFFF !important; }
+#btnGrid[class*="accent"]:hover, #btnList[class*="accent"]:hover { background: var(--yt-cta-hover) !important; }
+#btnGrid[class*="bg-white"]:hover, #btnList[class*="bg-white"]:hover { background: var(--yt-chip-hover) !important; }
+
+/* Ikon header/sidebar ala YouTube: lingkaran transparan 36px, hover gelap. */
+#btn-sidebar-toggle, #btn-sidebar-close, #btn-sidebar-open {
+  width: 36px !important; height: 36px !important;
+  min-height: 36px !important; min-width: 36px !important;
+  border-radius: 50% !important; background: transparent !important; color: #FFFFFF !important;
+  border: none !important; box-shadow: none !important;
+  display: inline-flex !important; align-items: center !important; justify-content: center !important;
+  cursor: pointer !important; transition: background 0.15s ease !important;
+}
+#btn-sidebar-toggle:hover, #btn-sidebar-close:hover, #btn-sidebar-open:hover { background: var(--yt-chip-hover) !important; color: #FFFFFF !important; }
+#btn-sidebar-toggle:active, #btn-sidebar-close:active, #btn-sidebar-open:active { background: var(--yt-chip-active) !important; }
+
+/* Clear di dalam input tetap 24px agar tidak menutup teks. */
+#tkClearSearch {
+  width: 24px !important; height: 24px !important; min-height: 24px !important;
+  border-radius: 50% !important; background: var(--yt-chip) !important; color: #FFFFFF !important;
+  border: none !important; font-size: 10px !important; padding: 0 !important;
+}
+#tkClearSearch:hover { background: var(--yt-chip-hover) !important; }
+
+/* Tombol nonaktif: redup, bukan mati total. */
+button:disabled { opacity: 0.5 !important; cursor: not-allowed !important; }
+
+/* ── Patch warna/kontras ronde 2: tombol kecil disamakan pil YouTube ── */
+/* R-31: Hapus per-item (rose faint), Share/Batal mungil (muted 11-12px), Reset (link underline), dan X badge yang kegedean 36px, disamakan ke bahasa pil YouTube. R-25: putih di #272727 kontras 12:1. R-06: 14px/500 ikut stack body. MOTION 1: hover/active hanya ganti background. */
+/* X kecil di badge filter: 20px lingkaran gelap, bukan pil putih 36px. */
+button.w-4[class*="bg-[var(--accent)]"] {
+  height: 20px !important; min-height: 20px !important;
+  width: 20px !important; min-width: 20px !important;
+  padding: 0 !important; border-radius: 50% !important;
+  background: var(--yt-chip) !important; color: #FFFFFF !important;
+  border: none !important; box-shadow: none !important;
+  font-size: 9px !important;
+  display: inline-flex !important; align-items: center !important; justify-content: center !important;
+}
+button.w-4[class*="bg-[var(--accent)]"]:hover { background: var(--yt-chip-hover) !important; }
+
+/* Hapus per-item: dari teks rose faint jadi pil gelap 36px teks putih (sinyal hapus tetap di bulkDelete merah). */
+button[class*="text-rose-400"],
+button[class*="text-rose-300"],
+button[class*="text-red-"] {
+  height: 36px !important; min-height: 36px !important;
+  padding: 0 16px !important; border-radius: 999px !important;
+  background: var(--yt-chip) !important; color: #FFFFFF !important;
+  border: none !important; box-shadow: none !important;
+  font-size: 14px !important; font-weight: 500 !important; letter-spacing: 0.25px !important;
+  display: inline-flex !important; align-items: center !important; justify-content: center !important;
+  gap: 6px !important; white-space: nowrap !important; cursor: pointer !important;
+  transition: background 0.15s ease !important;
+}
+button[class*="text-rose-400"]:hover,
+button[class*="text-rose-300"]:hover,
+button[class*="text-red-"]:hover { background: var(--yt-chip-hover) !important; color: #FFFFFF !important; }
+button[class*="text-rose-400"]:active,
+button[class*="text-rose-300"]:active,
+button[class*="text-red-"]:active { background: var(--yt-chip-active) !important; }
+
+/* Teks mungil (Share 11px, Batal, Reset underline): jadi pil gelap 36px. Grid/list + toggle sidebar + yang hidden dikecualikan. */
+button[class*="text-[var(--text-muted)]"]:not(#btnGrid):not(#btnList):not(.hidden),
+button[class*="text-[#9B9B9B]"]:not(#btn-sidebar-toggle):not(#btn-sidebar-close):not(#btn-sidebar-open):not(.hidden),
+button[class*="hover:underline"]:not(.hidden) {
+  height: 36px !important; min-height: 36px !important;
+  padding: 0 16px !important; border-radius: 999px !important;
+  background: var(--yt-chip) !important; color: #FFFFFF !important;
+  border: none !important; box-shadow: none !important; text-decoration: none !important;
+  font-size: 14px !important; font-weight: 500 !important; letter-spacing: 0.25px !important;
+  display: inline-flex !important; align-items: center !important; justify-content: center !important;
+  gap: 6px !important; white-space: nowrap !important; cursor: pointer !important;
+  transition: background 0.15s ease !important;
+}
+button[class*="text-[var(--text-muted)]"]:not(#btnGrid):not(#btnList):not(.hidden):hover,
+button[class*="text-[#9B9B9B]"]:not(#btn-sidebar-toggle):not(#btn-sidebar-close):not(#btn-sidebar-open):not(.hidden):hover,
+button[class*="hover:underline"]:not(.hidden):hover { background: var(--yt-chip-hover) !important; color: #FFFFFF !important; }
+
+/* ── Gradasi bg ala YouTube desktop (ronde 3, atas permintaan user) ── */
+/* R-31: page #0F0F0F (YouTube dark) melandai ke #000 di bawah + highlight radial putih 6-8% di atas, biar header vs konten ada kedalaman. Bukan glow warna, jadi R-01/R-13 aman. MOTION 1: statis, tanpa animasi. */
+html, body {
+  background-color: #000000 !important;
+  background-image:
+    radial-gradient(1400px 520px at 15% -10%, rgba(255,255,255,0.16), transparent 62%),
+    radial-gradient(1100px 480px at 85% -8%, rgba(255,255,255,0.12), transparent 58%),
+    radial-gradient(900px 600px at 50% 0%, rgba(255,255,255,0.07), transparent 65%),
+    linear-gradient(180deg, #212121 0%, #141414 22%, #0A0A0A 55%, #000000 100%) !important;
+  background-attachment: fixed !important;
+  background-repeat: no-repeat !important;
+}
+#portal-main, main { background: transparent !important; }
+
+/* ── Gradasi tombol keseluruhan (ronde 4, atas permintaan user) ── */
+/* R-31: semua pil tombol dikasih gradasi vertikal biar ada dimensi: primer putih melandai ke abu, sekunder #272727 melandai dari #3D3D3D, hapus merah melandai. Hover/active ikut ganti gradasi. R-01 override eksplisit user. MOTION 1: tanpa animasi. */
+:root {
+  --yt-cta-grad: linear-gradient(180deg, #FFFFFF 0%, #DCDCDC 100%);
+  --yt-cta-grad-hover: linear-gradient(180deg, #F4F4F4 0%, #CFCFCF 100%);
+  --yt-cta-grad-active: linear-gradient(180deg, #D9D9D9 0%, #BFBFBF 100%);
+  --yt-chip-grad: linear-gradient(180deg, #3D3D3D 0%, #262626 100%);
+  --yt-chip-grad-hover: linear-gradient(180deg, #4A4A4A 0%, #303030 100%);
+  --yt-chip-grad-active: linear-gradient(180deg, #2E2E2E 0%, #1C1C1C 100%);
+  --yt-del-grad: linear-gradient(180deg, #F43F5E 0%, #BE123C 100%);
+  --yt-del-grad-hover: linear-gradient(180deg, #FB7185 0%, #E11D48 100%);
+  --yt-del-grad-active: linear-gradient(180deg, #E11D48 0%, #9F1239 100%);
+}
+
+/* Primer putih bergradasi. */
+.btn-confirm,
+#procBtn,
+#btn-login.btn-grad,
+button.bg-accent, a.bg-accent,
+button[class*="bg-[var(--accent)]"], a[class*="bg-[var(--accent)]"],
+button[class*="bg-[#7C3AED]"],
+button[onclick*="switchToTab('create')"],
+button[onclick*="clearFilters(); clearSearch(); loadTernakKlip(1)"] {
+  background: var(--yt-cta-grad) !important;
+}
+.btn-confirm:hover, #procBtn:hover, #btn-login.btn-grad:hover,
+button.bg-accent:hover, a.bg-accent:hover,
+button[class*="bg-[var(--accent)]"]:hover, a[class*="bg-[var(--accent)]"]:hover,
+button[class*="bg-[#7C3AED]"]:hover,
+button[onclick*="switchToTab('create')"]:hover,
+button[onclick*="clearFilters(); clearSearch(); loadTernakKlip(1)"]:hover,
+main button.bg-accent:hover, main a.bg-accent:hover,
+main button[class*="bg-[var(--accent)]"]:hover, main a[class*="bg-[var(--accent)]"]:hover { background: var(--yt-cta-grad-hover) !important; }
+.btn-confirm:active, #procBtn:active, #btn-login.btn-grad:active,
+button.bg-accent:active, a.bg-accent:active,
+button[class*="bg-[var(--accent)]"]:active, a[class*="bg-[var(--accent)]"]:active,
+button[class*="bg-[#7C3AED]"]:active,
+button[onclick*="switchToTab('create')"]:active,
+button[onclick*="clearFilters(); clearSearch(); loadTernakKlip(1)"]:active,
+main button.bg-accent:active, main button[class*="bg-[var(--accent)]"]:active { background: var(--yt-cta-grad-active) !important; }
+
+/* Sekunder gelap bergradasi. */
+.btn-cancel,
+.tpl-btn,
+#prevPage, #nextPage,
+button[onclick="loadTernakKlip(TERNK_META.page||1)"],
+button[onclick="scanGlobalReco()"],
+button[onclick*="doRegenerate"],
+button[class*="bg-[#1E1E1E]"],
+button[class*="text-rose-400"],
+button[class*="text-rose-300"],
+button[class*="text-red-"],
+button[class*="text-[var(--text-muted)]"]:not(#btnGrid):not(#btnList):not(.hidden),
+button[class*="text-[#9B9B9B]"]:not(#btn-sidebar-toggle):not(#btn-sidebar-close):not(#btn-sidebar-open):not(.hidden),
+button[class*="hover:underline"]:not(.hidden) {
+  background: var(--yt-chip-grad) !important;
+}
+.btn-cancel:hover, .tpl-btn:hover, #prevPage:hover, #nextPage:hover,
+button[onclick="loadTernakKlip(TERNK_META.page||1)"]:hover,
+button[onclick="scanGlobalReco()"]:hover,
+button[onclick*="doRegenerate"]:hover,
+button[class*="bg-[#1E1E1E]"]:hover,
+button[class*="text-rose-400"]:hover,
+button[class*="text-rose-300"]:hover,
+button[class*="text-red-"]:hover,
+button[class*="text-[var(--text-muted)]"]:not(#btnGrid):not(#btnList):not(.hidden):hover,
+button[class*="text-[#9B9B9B]"]:not(#btn-sidebar-toggle):not(#btn-sidebar-close):not(#btn-sidebar-open):not(.hidden):hover,
+button[class*="hover:underline"]:not(.hidden):hover { background: var(--yt-chip-grad-hover) !important; }
+.btn-cancel:active, .tpl-btn:active, #prevPage:active, #nextPage:active,
+button[onclick="loadTernakKlip(TERNK_META.page||1)"]:active,
+button[onclick="scanGlobalReco()"]:active,
+button[onclick*="doRegenerate"]:active,
+button[class*="bg-[#1E1E1E]"]:active,
+button[class*="text-rose-400"]:active,
+button[class*="text-rose-300"]:active,
+button[class*="text-red-"]:active { background: var(--yt-chip-grad-active) !important; }
+
+/* Hapus bergradasi merah. */
+button[onclick="bulkDelete()"] { background: var(--yt-del-grad) !important; }
+button[onclick="bulkDelete()"]:hover { background: var(--yt-del-grad-hover) !important; }
+button[onclick="bulkDelete()"]:active { background: var(--yt-del-grad-active) !important; }
+
+/* Filter chip + segmented ikut bergradasi. */
+.chip { background: var(--yt-chip-grad) !important; }
+.chip:hover { background: var(--yt-chip-grad-hover) !important; }
+.chip.active { background: var(--yt-cta-grad) !important; }
+.chip.active:hover { background: var(--yt-cta-grad-hover) !important; }
+div:has(> #btnGrid) { background: var(--yt-chip-grad) !important; }
+#btnGrid[class*="accent"], #btnList[class*="accent"] { background: var(--yt-cta-grad) !important; }
+#btnGrid[class*="accent"]:hover, #btnList[class*="accent"]:hover { background: var(--yt-cta-grad-hover) !important; }
+
+/* Hamburger (btn-sidebar-open) hanya mobile: hide paksa di desktop, di mobile tetap fungsi buka drawer. */
+@media (min-width: 1024px) { #btn-sidebar-open { display: none !important; } }
+
+/* Thumbnail radius 5px: spesifik thumbnail saja, tanpa ubah rounded-lg global. */
+a.relative[class*="aspect-video"],
+.tk-card > a.relative,
+div[class*="aspect-video"][class*="overflow-hidden"] { border-radius: 5px !important; }
+a.relative[class*="aspect-video"] img,
+.tk-card > a.relative img,
+div[class*="aspect-video"][class*="overflow-hidden"] img { border-radius: 5px; }
+
+/* KT varian (append-only): kartu/thumbnail 5px, badge & tab sumber, rate — tanpa ubah .rounded-lg global. */
+.kt-card{border:1px solid var(--border);background:#141414;border-radius:5px;overflow:hidden}
+.kt-card img.kt-thumb{border-radius:5px;width:100%;height:100%;object-fit:cover}
+.src-badge-konten{background:#16a34a;color:#fff;font-size:10px;font-weight:700;padding:.15rem .5rem;border-radius:5px}
+/* src-tab pensiun: switch TernakKlip/Konten.com sekarang pakai .chip YouTube 32px (6 HTML). */
+#ktGrid .kt-rate{color:#4ade80;font-weight:700}
+
+/* Switch sumber campaign: chip YouTube 32px, aktif putih/hitam (ikut .chip.active). */
+/* R-31: ID rule lama (accent bg) dioverride agar switch ikut bahasa chip: inaktif #272727/teks putih, aktif putih/teks hitam, tanpa ikon. */
+#ktnSrcTernak.active,#ktnSrcKonten.active{background:var(--yt-cta) !important;color:#000000 !important;border-color:transparent !important}
+#ktnSrcTernak.active:hover,#ktnSrcKonten.active:hover{background:var(--yt-cta-hover) !important;color:#000000 !important}

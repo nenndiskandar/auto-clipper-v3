@@ -201,12 +201,36 @@ const REFIND_JOBS = new Map();
 let TRANS_JOB = null;
 const DEP_JOBS = new Map(); // dependency download/update jobs: target -> {proc,code,startedAt,logPath}  // key "run" -> job
 const CAMPAIGN_JOBS = new Map(); // campaign auto 1-click: campId -> {proc, code, startedAt, logPath, resultFile, session_id, stage, child}
+const KONTEN_JOBS = new Map(); // konten auto 1-click: slug -> {proc, code, startedAt, logPath, resultFile, session_id, stage, child}
+let KONTEN_CACHE = { at: 0, items: [] }; // server-side cache GET /api/konten-campaigns (TTL 60 detik), detail via GET /api/konten-campaign-detail/:slug
 const REDOWNLOAD_JOBS = new Map(); // redownload per-source: session -> {proc, code, startedAt, logPath, resultFile, url, index}
+const RAW_JOBS = new Map(); // raw create (non-youtube mentahan saja): session -> {proc,code,startedAt,resultFile,logPath,url,session_id}
+const HERMES_JOBS = new Map(); // hermes agent dari web: jobId -> {proc, code, startedAt, finishedAt, logPath, prompt, campKey, reply}
+const HERMES_THREADS = new Map(); // debat interaktif per campaign: campKey -> { msgs: [{role:'user'|'hermes', text, at}], sessionName, logPath, updatedAt }  // campKey = 'tk:<id>' | 'kt:<slug>'
+const HERMES_BIN = '/root/.local/bin/hermes';
+const HERMES_MAX = 2; // maks 2 perintah jalan bareng, anti-boros
 
 function safe(seg) {
   const decoded = decodeURIComponent(seg || '');
   if (!decoded || decoded.includes('..') || decoded.includes('/') || decoded.includes('\\')) throw new Error('bad path');
   return decoded;
+}
+
+// satu URL satu sesi: youtu.be/x sama dengan youtube.com/watch?v=x (abaikan si/list/t)
+function canonUrl(u) {
+  const s = String(u || '').trim();
+  if (!s) return '';
+  let m = s.match(/(?:v=|youtu\.be\/|\/v\/|\/embed\/|\/shorts\/)([\w-]{6,20})/i);
+  if (m) return 'yt:' + m[1];
+  m = s.match(/drive\.google\.com\/file\/d\/([\w-]{10,80})/i);
+  if (m) return 'gdrive:' + m[1];
+  try {
+    const url = new URL(s);
+    const host = url.hostname.toLowerCase().replace(/^(www\.|m\.|vm\.|vt\.)/, '');
+    const drop = ['si', 'list', 'index', 't', 'feature', 'pp', 'ab_channel'];
+    const kept = [...url.searchParams.keys()].filter(k => drop.indexOf(k.toLowerCase()) === -1).sort().map(k => k.toLowerCase() + '=' + url.searchParams.get(k)).join('&');
+    return host + url.pathname.replace(/\/$/, '').toLowerCase() + (kept ? '?' + kept : '');
+  } catch { return s.replace(/\/$/, ''); }
 }
 
 function json(res, code, obj) {
@@ -406,6 +430,39 @@ function listRawFiles(sessionDir) {
   out.sort((a,b) => (b.isVideo - a.isVideo) || (b.size - a.size) || (b.mtime - a.mtime));
   return out;
 }
+// cari file video mentahan sesi (_temp/_temp_gdrive/root) untuk /raw-thumb + has_raw
+function findRawVideo(sessionDir) {
+  try {
+    const cands = [];
+    for (const sub of ['_temp', '_temp_gdrive']) {
+      const base = path.join(sessionDir, sub);
+      try {
+        if (!fs.existsSync(base)) continue;
+        for (const f of fs.readdirSync(base)) {
+          if (!/\.(mp4|mkv|webm|mov|m4v)$/i.test(f)) continue;
+          const fp = path.join(base, f);
+          try { if (fs.statSync(fp).isFile() && fs.statSync(fp).size > 100 * 1024) cands.push(fp); } catch {}
+        }
+      } catch {}
+    }
+    try {
+      for (const f of fs.readdirSync(sessionDir)) {
+        if (f.startsWith('.') || f.startsWith('_')) continue;
+        if (!/\.(mp4|mkv|webm|mov|m4v)$/i.test(f)) continue;
+        if (/^_full_src/i.test(f)) { try { const fp = path.join(sessionDir, f); if (fs.statSync(fp).size > 100*1024) return fp; } catch {} }
+      }
+      for (const f of fs.readdirSync(sessionDir)) {
+        if (f.startsWith('.') || f.startsWith('_')) continue;
+        if (!/\.(mp4|mkv|webm|mov|m4v)$/i.test(f)) continue;
+        const fp = path.join(sessionDir, f);
+        try { if (fs.statSync(fp).isFile() && fs.statSync(fp).size > 100 * 1024) cands.push(fp); } catch {}
+      }
+    } catch {}
+    if (!cands.length) return null;
+    cands.sort((a, b) => { try { return fs.statSync(b).size - fs.statSync(a).size; } catch { return 0; } });
+    return cands[0];
+  } catch { return null; }
+}
 function _listSessions() {
   return fs.readdirSync(SESSIONS)
     .filter(d => fs.existsSync(path.join(SESSIONS, d, 'session_data.json')))
@@ -416,6 +473,9 @@ function _listSessions() {
         const hlCount = Array.isArray(data.highlights) ? data.highlights.length : 0;
         const campaign = readCampaignBrief(sd, data);
         const clips = listClips(sd, data.highlights);
+        let _raw = [];
+        try { _raw = listRawFiles(sd); } catch {}
+        const _hasRaw = _raw.some(f => f.isVideo);
         return {
           id: d,
           url: data.url || null,
@@ -428,6 +488,8 @@ function _listSessions() {
           total: clips.length,
           total_highlights: hlCount,
           clips,
+          has_raw: _hasRaw,
+          raw_count: _raw.filter(f => f.isVideo).length,
           has_campaign: !!campaign,
           campaign: campaign ? {
             campaign_id: campaign.campaign_id || campaign.public_id || d.replace(/^tk_/, ''),
@@ -673,6 +735,69 @@ const server = http.createServer((req, res) => {
       return;
     }
 
+    // GET /api/konten-campaigns?page=1&limit=36&search=...&category=... - paginated proxy untuk konten (cache server 60s)
+    if (p === '/api/konten-campaigns' || p.startsWith('/api/konten-campaigns?')) {
+      if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' });
+      const qPage = Math.max(1, parseInt(u.searchParams.get('page') || '1', 10));
+      const qLimit = Math.max(1, Math.min(100, parseInt(u.searchParams.get('limit') || '36', 10)));
+      const qSearch = (u.searchParams.get('search') || u.searchParams.get('q') || '').trim().slice(0, 80).toLowerCase();
+      const qCategory = (u.searchParams.get('category') || '').trim().slice(0, 40).toLowerCase();
+      const serveKonten = () => {
+        let items = Array.isArray(KONTEN_CACHE.items) ? KONTEN_CACHE.items : [];
+        if (qSearch) items = items.filter(c => (((c.title || '') + ' ' + (c.brand || '') + ' ' + (c.slug || '')).toLowerCase().includes(qSearch)));
+        if (qCategory) items = items.filter(c => String(c.category || '').toLowerCase() === qCategory);
+        const total = items.length;
+        const total_pages = Math.max(1, Math.ceil(total / qLimit));
+        const page = Math.min(qPage, total_pages);
+        const data = items.slice((page - 1) * qLimit, page * qLimit);
+        return json(res, 200, { status: 'success', data, meta: { page, limit: qLimit, total, total_pages } });
+      };
+      if (Date.now() - KONTEN_CACHE.at < 60000 && KONTEN_CACHE.items.length) return serveKonten();
+      const https = require('https');
+      const proxyReq = https.request({ hostname: 'konten.com', path: '/api/campaigns', method: 'GET', headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' } }, (proxyRes) => {
+        let resBody = '';
+        proxyRes.on('data', chunk => resBody += chunk);
+        proxyRes.on('end', () => {
+          try {
+            const jp = JSON.parse(resBody);
+            const arr = jp.campaigns || jp.data || [];
+            KONTEN_CACHE = { at: Date.now(), items: Array.isArray(arr) ? arr : [] };
+            return serveKonten();
+          } catch (e) {
+            if (KONTEN_CACHE.items.length) return serveKonten();
+            return json(res, 500, { error: 'Invalid JSON from Konten.com: ' + resBody.slice(0, 100) });
+          }
+        });
+      });
+      proxyReq.on('error', e => { if (KONTEN_CACHE.items.length) return serveKonten(); return json(res, 500, { error: e.message }); });
+      proxyReq.end();
+      return;
+    }
+
+    // GET /api/konten-campaign-detail/:slug - full campaign detail (brief, materi, rate/cpm)
+    const mKontenDetail = p.match(/^\/api\/konten-campaign-detail\/([^/]+)$/);
+    if (mKontenDetail && req.method === 'GET') {
+      const kSlug = encodeURIComponent(mKontenDetail[1]);
+      const https = require('https');
+      const proxyReq = https.request({ hostname: 'konten.com', path: `/api/campaigns/${kSlug}`, method: 'GET', headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' } }, (proxyRes) => {
+        let resBody = '';
+        proxyRes.on('data', chunk => resBody += chunk);
+        proxyRes.on('end', () => {
+          try {
+            const jp = JSON.parse(resBody);
+            const det = jp.campaign || jp.data;
+            if (!det) return json(res, proxyRes.statusCode === 404 ? 404 : 500, jp);
+            return json(res, 200, { status: 'success', data: det });
+          } catch (e) {
+            return json(res, 500, { error: 'Invalid JSON from Konten.com: ' + resBody.slice(0, 100) });
+          }
+        });
+      });
+      proxyReq.on('error', e => json(res, 500, { error: e.message }));
+      proxyReq.end();
+      return;
+    }
+
     if (p === '/logout') { res.writeHead(302, { Location: '/', 'Set-Cookie': `${COOKIE_NAME}=; Path=/; Max-Age=0` }); return res.end(); }
     // --- public routes: video stream & download (tanpa auth) ---
     const mVidPub = p.match(/^\/(video|download)\/([^/]+)\/(.+)$/);
@@ -857,6 +982,27 @@ const server = http.createServer((req, res) => {
             json(res, 200, { ok: true, session_id: j.session_id });
           } else {
             json(res, 500, { error: j.error || 'Gagal menyiapkan sesi campaign' });
+          }
+        } catch (e) {
+          json(res, 500, { error: 'Format output salah: ' + out });
+        }
+      });
+      return;
+    }
+    // POST /api/konten/process/:slug - Inisialisasi Master Sesi Konten.com (legacy, cepat, mirror campaign; list: GET /api/konten-campaigns)
+    if (p.startsWith('/api/konten/process/') && req.method === 'POST' && !p.startsWith('/api/konten/auto')) {
+      const kslug = p.split('/')[4];
+      if (!kslug) return json(res, 400, { error: 'konten slug required' });
+      const proc = spawn(PY, [path.join(__dirname, 'phase1_konten.py'), kslug]);
+      let out = '';
+      proc.stdout.on('data', d => out += d);
+      proc.on('close', code => {
+        try {
+          const j = JSON.parse(out);
+          if (code === 0 && j.ok) {
+            json(res, 200, { ok: true, session_id: j.session_id });
+          } else {
+            json(res, 500, { error: j.error || 'Gagal menyiapkan sesi konten' });
           }
         } catch (e) {
           json(res, 500, { error: 'Format output salah: ' + out });
@@ -1063,13 +1209,15 @@ const server = http.createServer((req, res) => {
           job.stage = 'highlight';
           let sourceUrl = '';
           let _allSources = [];
-          const isGDriveFolder = (u)=> /\/drive\/folders\//.test(String(u));
+          const isGDriveFolder = (u)=> /\/folders\//i.test(String(u || ''));
           const isExcludedLabel = (lb)=> /poster|thumbnail|cover|image|foto|banner|sample|mockup/i.test(String(lb||'').toLowerCase());
           const isFileUrl = (u)=> !isGDriveFolder(u);
           // helper: expand GDrive folder - PRIMARY gdown --json (rclone-friendly), fallback yt-dlp
           // gdown --json bekerja untuk folder public bahkan saat yt-dlp 400 Private/Unavailable
           const tryExpandFolder = (folderUrl)=>{
             // PRIMARY: gdown --json (rclone stack: gdown list + rclone/gdown download)
+            // normalisasi /drive/u/<n>/folders/ -> /drive/folders/ (gdown --json butuh kanonis)
+            try { folderUrl = String(folderUrl || '').replace(/(drive\.google\.com\/drive)(\/u\/\d+)?(\/folders\/)/i, '$1$3'); } catch {}
             try {
               const out = require('child_process').execFileSync(PY, ['-m','gdown','--json', String(folderUrl)], {encoding:'utf-8', timeout:25000, maxBuffer:1024*1024*8});
               const arr = JSON.parse(out);
@@ -1189,6 +1337,23 @@ const server = http.createServer((req, res) => {
             if (!_allSources.length) {
               try { const sd0 = JSON.parse(fs.readFileSync(path.join(sessionDir, 'session_data.json'), 'utf8')); if (sd0.url) _allSources = [{url: sd0.url, label: ''}]; } catch {}
             }
+            // satu URL satu sesi: stray manual (tanpa campaign, tanpa klip) dengan URL sama digabung ke sesi campaign ini
+            try {
+              const _others = _listSessions().filter(s => s.id !== sessionId && s.url);
+              const _seenSrc = new Set();
+              for (const _s of _allSources) {
+                const _u = _s && _s.url;
+                if (!_u || _seenSrc.has(canonUrl(_u))) continue;
+                _seenSrc.add(canonUrl(_u));
+                const _dup = _others.find(s => { try { return canonUrl(s.url) === canonUrl(_u); } catch { return false; } });
+                if (_dup && !_dup.has_campaign && !(_dup.total > 0)) {
+                  try { fs.rmSync(path.join(SESSIONS, _dup.id), { recursive: true, force: true }); invalidateSessions(); } catch {}
+                  try { fs.appendFileSync(logPath, `[INFO] Stray manual ${_dup.id} (URL sama) digabung ke ${sessionId}\n`); } catch {}
+                } else if (_dup) {
+                  try { fs.appendFileSync(logPath, `[WARN] URL ${_u.slice(0,60)} juga dipakai sesi ${_dup.id} (ada campaign/klip, dibiarkan)\n`); } catch {}
+                }
+              }
+            } catch {}
             const ranked = getRanked(_allSources);
             if (ranked.length) {
               try { fs.appendFileSync(logPath, `[INFO] Sources ranked ${ranked.length}: ${ranked.map(r=> r.label||r.url.slice(0,40)+' score='+r._score).join(' | ').slice(0,400)}\n`); } catch {}
@@ -1304,7 +1469,7 @@ const server = http.createServer((req, res) => {
             };
             const _results = new Array(sourceUrls.length);
             let _next = 0;
-            const _workers = Array.from({ length: Math.min(3, sourceUrls.length) }, async ()=>{
+            const _workers = Array.from({ length: Math.min(5, sourceUrls.length) }, async ()=>{
               while (_next < sourceUrls.length) { const i = _next++; _results[i] = await runOneSource(sourceUrls[i], i); }
             });
             await Promise.all(_workers);
@@ -1488,6 +1653,649 @@ const server = http.createServer((req, res) => {
       });
       return;
     }
+    // POST /api/konten/auto/:slug - One-click Konten.com -> brief AI + highlight + auto-render (mirror campaign chain; detail: GET /api/konten-campaign-detail/:slug)
+    if (p.startsWith('/api/konten/auto/') && req.method === 'POST' && !p.includes('/status') && !p.includes('/cancel')) {
+      const segs = p.split('/').filter(Boolean);
+      const slug = segs[3]; // api/konten/auto/:slug
+      if (!slug) return json(res, 400, { error: 'konten slug required' });
+      const prev = KONTEN_JOBS.get(slug);
+      if (prev && prev.code === undefined) return json(res, 409, { error: 'Konten ini masih diproses', stage: prev.stage });
+      let body = '';
+      req.on('data', c => body += c);
+      req.on('end', () => {
+        let o = {};
+        try { o = JSON.parse(body || '{}'); } catch {}
+        const preset = String(o.preset || o.template || 'tiktok_viral').trim() || 'tiktok_viral';
+        const numClipsRaw = String(o.num_clips ?? o.numClips ?? 'auto').trim();
+        const numClips = numClipsRaw;
+        const autoRender = o.auto_render !== false && o.autoRender !== false;
+        const topN = Math.max(1, Math.min(10, parseInt(o.top_n ?? o.topN ?? '3', 10) || 3));
+        const logPath = path.join(ROOT, 'output', `konten_auto_${slug}_${Date.now()}.log`);
+        const resultFile = path.join(ROOT, 'output', `.konten_auto_${slug}_${Date.now()}.json`);
+        try {
+          const olds = fs.readdirSync(path.join(ROOT, 'output')).filter(f => /^konten_auto_.*\.log$/.test(f)).sort();
+          while (olds.length >= 20) fs.unlinkSync(path.join(ROOT, 'output', olds.shift()));
+        } catch {}
+        try { fs.mkdirSync(path.join(ROOT, 'output'), { recursive: true }); } catch {}
+        fs.writeFileSync(logPath, `===== konten auto ${slug} preset=${preset} num_clips=${numClips} topN=${topN} autoRender=${autoRender} ${new Date().toISOString()} =====\n`);
+        const job = { slug, campId: slug, preset, numClips, topN, autoRender, stage: 'konten', code: undefined, startedAt: Date.now(), logPath, resultFile, session_id: `kc_${slug}`, sessionDir: path.join(SESSIONS, `kc_${slug}`), proc: null, count: 0 };
+        KONTEN_JOBS.set(slug, job);
+        const kontenProc = spawn(PY, [path.join(__dirname, 'phase1_konten.py'), slug]);
+        job.proc = kontenProc;
+        let outBuf = '';
+        kontenProc.stdout.on('data', d => { outBuf += d; try { fs.appendFileSync(logPath, d); } catch {} });
+        kontenProc.stderr.on('data', d => { try { fs.appendFileSync(logPath, d); } catch {} });
+        kontenProc.on('close', code => {
+          if (code !== 0) {
+            job.code = code; job.finishedAt = Date.now(); job.stage = 'failed';
+            try { fs.writeFileSync(resultFile, JSON.stringify({ ok: false, stage: 'konten', error: (outBuf || '').slice(-1500) || 'Konten setup gagal' })); } catch {}
+            return;
+          }
+          let j = null;
+          let jsonLine = null;
+          try {
+            const lines = outBuf.split('\n').map(l=>l.trim()).filter(l=>l.startsWith('{') && l.endsWith('}'));
+            if (lines.length) jsonLine = lines[lines.length-1];
+            else {
+              const m = outBuf.match(/\{[\s\S]*"ok"[\s\S]*\}/);
+              if (m) jsonLine = m[0];
+            }
+            if (jsonLine) j = JSON.parse(jsonLine);
+            else {
+              // try last JSON object via bracket counting (fallback)
+              const lastBrace = outBuf.lastIndexOf('}');
+              const firstBrace = outBuf.indexOf('{');
+              if (firstBrace!==-1 && lastBrace!==-1) {
+                const cand = outBuf.slice(firstBrace, lastBrace+1);
+                // find the last complete JSON starting from the end that parses
+                for (let i=cand.lastIndexOf('{'); i>=0; i=cand.lastIndexOf('{', i-1)) {
+                  try { const c=JSON.parse(cand.slice(i)); if (c && typeof c.ok!=='undefined') { jsonLine=cand.slice(i); j=c; break; } } catch {}
+                  if (i<=0) break;
+                }
+              }
+            }
+          } catch { j = null; }
+          if (!j || !j.ok) {
+            job.code = 1; job.stage = 'failed'; job.finishedAt = Date.now();
+            const errPreview = (outBuf || '').replace(/\n/g,' | ').slice(-700);
+            const errMsg = (j && j.error) || (jsonLine ? 'Konten JSON ok!=true' : ('No JSON in output: ' + errPreview));
+            try { fs.writeFileSync(resultFile, JSON.stringify({ ok: false, stage: 'konten', error: errMsg })); } catch {}
+            try { fs.appendFileSync(logPath, `\n[ERROR] Konten JSON invalid: ${errPreview}\n`); } catch {}
+            return;
+          }
+          const sessionId = j.session_id || `kc_${slug}`;
+          const sessionDir = path.join(SESSIONS, sessionId);
+          job.session_id = sessionId; job.sessionDir = sessionDir; job.stage = 'brief';
+          // --- Brief AI: parse brief.pdf -> ai_brief.json (fallback deskripsi) ---
+          let aiBrief = null;
+          let bgmPath = null;
+          try {
+            try { fs.appendFileSync(logPath, `[INFO] Brief AI parsing (brief.pdf -> AI highlights/hashtag/durasi)...\n`); } catch {}
+            const briefOut = require('child_process').execFileSync(PY, [path.join(__dirname, 'brief_processor.py'), sessionDir], { encoding: 'utf-8', timeout: 180000, maxBuffer: 1024*1024*4 });
+            try { fs.appendFileSync(logPath, `[INFO] Brief AI out: ${String(briefOut).slice(0, 600)}\n`); } catch {}
+            try { aiBrief = JSON.parse(fs.readFileSync(path.join(sessionDir, 'ai_brief.json'), 'utf8')); } catch {}
+            if (aiBrief) {
+              try { fs.appendFileSync(logPath, `[INFO] Brief AI ok dur=${aiBrief.duration_min}-${aiBrief.duration_max} req=${(aiBrief.hashtags_required||[]).join(' ')} sug=${(aiBrief.hashtags_suggested||[]).join(' ')} music=${aiBrief.music_url || aiBrief.music_query || '-'} hook=${(aiBrief.hook_wajib||'').slice(0,40) || '-'} source=${aiBrief.brief_source||'-'}\n`); } catch {}
+            }
+          } catch (e) {
+            try { fs.appendFileSync(logPath, `[WARN] Brief AI gagal: ${String(e.message||e).slice(0, 300)}\n`); } catch {}
+            try { aiBrief = JSON.parse(fs.readFileSync(path.join(sessionDir, 'ai_brief.json'), 'utf8')); } catch {}
+          }
+          // --- Backsound: TikTok sound cache (WORKFLOW step 3) ---
+          // TikTok sound_id -> output/bgm/<id>.mp3 cache, miss -> yt-dlp --cookies --impersonate chrome -x --audio-format mp3 <canonical>
+          try {
+            const musicUrl = aiBrief && (aiBrief.music_url || null);
+            const musicQuery = aiBrief && (aiBrief.music_query || null);
+            const targetMp3 = path.join(sessionDir, '_temp', 'music.mp3');
+            const bgmCacheDir = path.join(ROOT, 'output', 'bgm');
+            const cookiesCandidates = [path.join(ROOT,'cookies.txt')];
+            let cookiesPath = null; for (const c of cookiesCandidates) { try { if (fs.existsSync(c) && fs.statSync(c).size>0) { cookiesPath=c; break; } } catch {} }
+            const ensureTemp = () => { try { fs.mkdirSync(path.join(sessionDir,'_temp'), {recursive:true}); } catch {} };
+            const ensureBgmCache = () => { try { fs.mkdirSync(bgmCacheDir, {recursive:true}); } catch {} };
+            const isTikTokUrl = (u)=> /tiktok\.com/i.test(String(u||'')) || /vt\.tiktok\.com|vm\.tiktok\.com/i.test(String(u||''));
+            const extractTikTokId = (u)=> { const m = String(u||'').match(/\/video\/(\d{8,})/); return m ? m[1] : null; };
+            const resolveTikTokCanonical = (shortUrl)=>{
+              try {
+                const pyCode = "import sys, urllib.request\nurl=sys.argv[1]\ntry:\n  req=urllib.request.Request(url, headers={'User-Agent':'Mozilla/5.0'})\n  with urllib.request.urlopen(req, timeout=10) as r:\n    print(r.geturl())\nexcept Exception as e:\n  print(url)\n";
+                const out = require('child_process').execFileSync(PY, ['-c', pyCode, String(shortUrl)], {encoding:'utf-8', timeout:12000}).trim();
+                if (out && /tiktok\.com\/@[^\/]+\/video\/\d+/.test(out)) return out;
+                return out || shortUrl;
+              } catch { return shortUrl; }
+            };
+            if (musicUrl) {
+              const tikIdFromUrl = extractTikTokId(musicUrl);
+              const isTik = isTikTokUrl(musicUrl);
+              if (isTik) {
+                let cacheHit = null;
+                if (tikIdFromUrl) {
+                  const cached = path.join(bgmCacheDir, `${tikIdFromUrl}.mp3`);
+                  if (fs.existsSync(cached) && fs.statSync(cached).size>1000) cacheHit = cached;
+                }
+                if (!cacheHit) {
+                  try {
+                    const canonicalPre = resolveTikTokCanonical(String(musicUrl));
+                    const preId = extractTikTokId(canonicalPre);
+                    if (preId) {
+                      const cached2 = path.join(bgmCacheDir, `${preId}.mp3`);
+                      if (fs.existsSync(cached2) && fs.statSync(cached2).size>1000) cacheHit = cached2;
+                    }
+                  } catch {}
+                }
+                if (cacheHit) {
+                  ensureTemp();
+                  try { fs.copyFileSync(cacheHit, targetMp3); bgmPath = targetMp3; } catch(e2) { try { fs.appendFileSync(logPath, `[WARN] Cache copy gagal: ${String(e2.message||e2).slice(0,120)}\n`);} catch{} }
+                  if (bgmPath) try { fs.appendFileSync(logPath, `[INFO] Backsound cache HIT ${cacheHit} -> ${targetMp3} ${(fs.statSync(bgmPath).size/1024).toFixed(0)}KB (reuse, no download)\n`);} catch{}
+                }
+                if (!bgmPath) {
+                  try { fs.appendFileSync(logPath, `[INFO] Backsound TikTok cache MISS, download music_url: ${String(musicUrl).slice(0,80)}\n`);} catch{}
+                  ensureTemp(); ensureBgmCache();
+                  let canonical = String(musicUrl);
+                  if (/vt\.tiktok\.com|vm\.tiktok\.com/i.test(canonical) || !/\/video\/\d+/.test(canonical)) {
+                    try { canonical = resolveTikTokCanonical(canonical); try{fs.appendFileSync(logPath, `[INFO] TikTok resolved canonical: ${canonical.slice(0,90)}\n`);}catch{} } catch{}
+                  }
+                  const idForCache = extractTikTokId(canonical) || tikIdFromUrl || 'tiktok_sound';
+                  const cacheOut = path.join(bgmCacheDir, `${idForCache}.mp3`);
+                  const args = ['-m','yt_dlp','-x','--audio-format','mp3','--audio-quality','0','--no-playlist','--no-warnings','--impersonate','chrome','-o', cacheOut.replace(/\.mp3$/,'.%(ext)s'), String(canonical)];
+                  if (cookiesPath) { args.splice(args.length-1, 0, '--cookies', cookiesPath); }
+                  try { const dp = require('child_process').execFileSync(PY, ['-c','from utils.helpers import get_deno_path;import pathlib;print(get_deno_path() or "")'], {encoding:'utf-8', timeout:4000, cwd: ROOT}).trim(); if (dp && fs.existsSync(dp)) { args.splice(args.length-1, 0, '--js-runtimes', `deno:${dp}`); } } catch {}
+                  try {
+                    require('child_process').execFileSync(PY, args, {encoding:'utf-8', timeout:90000, maxBuffer:1024*1024*8});
+                    let finalCache = null;
+                    if (fs.existsSync(cacheOut) && fs.statSync(cacheOut).size>1000) finalCache = cacheOut;
+                    else {
+                      try {
+                        const files = fs.readdirSync(bgmCacheDir).filter(f=> f.endsWith('.mp3') && fs.statSync(path.join(bgmCacheDir,f)).size>1000);
+                        const cand = files.find(f=> f.includes(idForCache)) || files.sort((a,b)=> fs.statSync(path.join(bgmCacheDir,b)).mtimeMs - fs.statSync(path.join(bgmCacheDir,a)).mtimeMs)[0];
+                        if (cand) finalCache = path.join(bgmCacheDir, cand);
+                      } catch {}
+                    }
+                    if (finalCache) {
+                      try { fs.copyFileSync(finalCache, targetMp3); bgmPath = targetMp3; } catch {}
+                      if (bgmPath) try{fs.appendFileSync(logPath, `[INFO] Backsound TikTok OK ${finalCache} ${(fs.statSync(finalCache).size/1024).toFixed(0)}KB -> ${targetMp3} (cached)\n`);}catch{}
+                      else try{fs.appendFileSync(logPath, `[WARN] Backsound TikTok download ok tapi copy ke ${targetMp3} gagal\n`);}catch{}
+                    } else try{fs.appendFileSync(logPath, `[WARN] Backsound TikTok download selesai tapi file tidak ditemukan di ${bgmCacheDir}\n`);}catch{}
+                  } catch(e3) { try{fs.appendFileSync(logPath, `[WARN] Backsound TikTok gagal: ${String(e3.message||e3).slice(0,350)}\n`);}catch{} }
+                }
+              } else {
+                try { fs.appendFileSync(logPath, `[INFO] Backsound download dari music_url: ${String(musicUrl).slice(0, 80)}\n`); } catch {}
+                ensureTemp();
+                const args = ['-m','yt_dlp','-x','--audio-format','mp3','--audio-quality','0','--no-playlist','--no-warnings','-o', targetMp3.replace(/\.mp3$/,'.%(ext)s'), String(musicUrl)];
+                if (cookiesPath) { args.splice(args.length-1, 0, '--cookies', cookiesPath); }
+                try { const dp = require('child_process').execFileSync(PY, ['-c','from utils.helpers import get_deno_path;import pathlib;print(get_deno_path() or "")'], {encoding:'utf-8', timeout:4000, cwd: ROOT}).trim(); if (dp && fs.existsSync(dp)) { args.splice(args.length-1, 0, '--js-runtimes', `deno:${dp}`); } } catch {}
+                try {
+                  require('child_process').execFileSync(PY, args, {encoding:'utf-8', timeout:60000, maxBuffer:1024*1024*4});
+                  if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size>1000) { bgmPath = targetMp3; }
+                  else {
+                    try { const files = fs.readdirSync(path.join(sessionDir,'_temp')); const cand = files.find(f=> f.startsWith('music.') && fs.statSync(path.join(sessionDir,'_temp',f)).size>1000); if (cand) bgmPath = path.join(sessionDir,'_temp',cand); } catch {}
+                  }
+                  if (bgmPath) try { fs.appendFileSync(logPath, `[INFO] Backsound OK ${bgmPath} ${(fs.statSync(bgmPath).size/1024).toFixed(0)}KB\n`); } catch {}
+                  else try { fs.appendFileSync(logPath, `[WARN] Backsound download selesai tapi file tidak ditemukan\n`); } catch {}
+                } catch(e4) { try { fs.appendFileSync(logPath, `[WARN] Backsound gagal (music_url): ${String(e4.message||e4).slice(0, 250)}\n`); } catch {} }
+              }
+            } else if (musicQuery) {
+              try { fs.appendFileSync(logPath, `[INFO] Backsound search query: ${String(musicQuery).slice(0, 80)}\n`); } catch {}
+              ensureTemp();
+              const searchUrl = `ytsearch1:${String(musicQuery).slice(0, 80)}`;
+              const args2 = ['-m','yt_dlp','-x','--audio-format','mp3','--audio-quality','0','--no-playlist','--no-warnings','-o', targetMp3.replace(/\.mp3$/,'.%(ext)s'), searchUrl];
+              if (cookiesPath) { args2.splice(args2.length-1, 0, '--cookies', cookiesPath); }
+              try {
+                require('child_process').execFileSync(PY, args2, {encoding:'utf-8', timeout:60000, maxBuffer:1024*1024*4});
+                if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size>1000) bgmPath = targetMp3;
+                else { try { const files = fs.readdirSync(path.join(sessionDir,'_temp')); const cand = files.find(f=> f.startsWith('music.') && fs.statSync(path.join(sessionDir,'_temp',f)).size>1000); if (cand) bgmPath = path.join(sessionDir,'_temp',cand); } catch {} }
+                if (bgmPath) try { fs.appendFileSync(logPath, `[INFO] Backsound search OK ${bgmPath}\n`); } catch {}
+              } catch(e5) { try { fs.appendFileSync(logPath, `[WARN] Backsound search gagal: ${String(e5.message||e5).slice(0, 250)}\n`); } catch {} }
+            } else {
+              try { fs.appendFileSync(logPath, `[INFO] Brief tidak minta backsound spesifik - skip download music\n`); } catch {}
+            }
+          } catch(e) { try { fs.appendFileSync(logPath, `[WARN] Backsound step error: ${String(e.message||e).slice(0,200)}\n`); } catch {} }
+
+          job.stage = 'highlight';
+          let sourceUrl = '';
+          let _allSources = [];
+          const isGDriveFolder = (u)=> /\/folders\//i.test(String(u || ''));
+          const isExcludedLabel = (lb)=> /poster|thumbnail|cover|image|foto|banner|sample|mockup/i.test(String(lb||'').toLowerCase());
+          const isFileUrl = (u)=> !isGDriveFolder(u);
+          // helper: expand GDrive folder - PRIMARY gdown --json (rclone-friendly), fallback yt-dlp
+          // gdown --json bekerja untuk folder public bahkan saat yt-dlp 400 Private/Unavailable
+          const tryExpandFolder = (folderUrl)=>{
+            // PRIMARY: gdown --json (rclone stack: gdown list + rclone/gdown download)
+            // normalisasi /drive/u/<n>/folders/ -> /drive/folders/ (gdown --json butuh kanonis)
+            try { folderUrl = String(folderUrl || '').replace(/(drive\.google\.com\/drive)(\/u\/\d+)?(\/folders\/)/i, '$1$3'); } catch {}
+            try {
+              const out = require('child_process').execFileSync(PY, ['-m','gdown','--json', String(folderUrl)], {encoding:'utf-8', timeout:25000, maxBuffer:1024*1024*8});
+              const arr = JSON.parse(out);
+              if (Array.isArray(arr) && arr.length) {
+                const isVideoPath = (pp)=> /\.(mp4|mov|mkv|webm|avi|m4v|mpg|mpeg)$/i.test(String(pp||''));
+                const isExcludedPath = (pp)=> /(^|\/)\.DS_Store$/i.test(String(pp)) || /\.(zip|rar|7z|wav|mp3|aac|flac|docx?|pdf|xlsx?|pptx?|txt|html)$/i.test(String(pp)) || isExcludedLabel(String(pp||''));
+                let videoUrls = arr.filter(e=> isVideoPath(e.path) && !isExcludedPath(e.path)).map(e=> e.url).filter(Boolean);
+                if (!videoUrls.length) {
+                  const fallback = arr.filter(e=> !isExcludedPath(e.path) && !/\.(docx|pdf|zip|wav|html)$/i.test(String(e.path||''))).map(e=> e.url).filter(Boolean);
+                  if (fallback.length) videoUrls = fallback;
+                }
+                // prefer mp4 > mov > mkv > webm (mp4 biasanya <500MB, mov raw besar)
+                if (videoUrls.length) {
+                  const urlToPath = new Map(arr.map(e=>[e.url, e.path]));
+                  const scoreExt = (u, pp)=>{ const p=String(pp||'').toLowerCase(); if (p.endsWith('.mp4')) return 100; if (p.endsWith('.mov')) return 80; if (p.endsWith('.mkv')) return 70; if (p.endsWith('.webm')) return 60; if (p.endsWith('.avi')) return 55; return 50; };
+                  videoUrls.sort((a,b)=> scoreExt(b, urlToPath.get(b)) - scoreExt(a, urlToPath.get(a)));
+                  try { fs.appendFileSync(logPath, `[INFO] gdown expand ${String(folderUrl).slice(0,60)} -> ${arr.length} entries, video ${videoUrls.length} (pref mp4)\n`); } catch {}
+                  return videoUrls;
+                }
+                const allUrls = arr.map(e=> e.url).filter(Boolean);
+                if (allUrls.length) { try { fs.appendFileSync(logPath, `[INFO] gdown expand ${String(folderUrl).slice(0,60)} -> ${arr.length} entries (no video filter, return all)\n`); } catch {} return allUrls; }
+              }
+            } catch (e) {
+              try { fs.appendFileSync(logPath, `[WARN] gdown expand gagal: ${String(folderUrl).slice(0,60)} -> ${String(e.message||e).slice(0,180)}\n`); } catch {}
+            }
+            // FALLBACK: yt-dlp --flat-playlist (legacy, sering 400 untuk private)
+            try {
+              const cookiesPath = (()=>{ const c1=path.join(ROOT,'cookies.txt'); if (fs.existsSync(c1)) return c1; const c2=path.join(ROOT,'output','cookies.txt'); if (fs.existsSync(c2)) return c2; return null; })();
+              const args = ['-m','yt_dlp','--flat-playlist','--skip-download','-J', folderUrl];
+              if (cookiesPath) { args.splice(args.length-1,0,'--cookies',cookiesPath); }
+              const out = require('child_process').execFileSync(PY, args, {encoding:'utf-8', timeout:18000, maxBuffer:1024*1024*8});
+              const j = JSON.parse(out);
+              const entries = Array.isArray(j.entries) ? j.entries : (Array.isArray(j) ? j : []);
+              const fileUrls = entries.map(e=>{
+                const id = e.id || e.url || '';
+                if (!id) return null;
+                if (/^[\w-]{25,}/.test(String(id)) && !String(id).startsWith('http')) return `https://drive.google.com/file/d/${id}/view`;
+                if (String(id).startsWith('http')) return String(id);
+                return null;
+              }).filter(Boolean);
+              const isImageEntry = (e)=> /\.(jpg|jpeg|png|webp|gif|bmp|pdf)$/i.test(String(e.title||'')) || String(e.ext||'').match(/^(jpg|jpeg|png|webp|gif|bmp|pdf)$/i) || isExcludedLabel(String(e.title||''));
+              const videoEntries = entries.filter(e=> !isImageEntry(e));
+              const videoUrls = videoEntries.map(e=>{
+                const id = e.id || '';
+                if (/^[\w-]{25,}/.test(String(id)) && !String(id).startsWith('http')) return `https://drive.google.com/file/d/${id}/view`;
+                return null;
+              }).filter(Boolean);
+              return videoUrls.length ? videoUrls : fileUrls;
+            } catch (e) {
+              try { fs.appendFileSync(logPath, `[WARN] Expand folder yt-dlp fallback gagal: ${String(folderUrl).slice(0,60)} -> ${String(e.message||e).slice(0,180)}\n`); } catch {}
+              return [];
+            }
+          };
+          const getRanked = (arr)=>{
+            const norm = (arr||[]).map(x=> typeof x==='string' ? {url:x,label:''} : {url:x.url||x,label:x.label||''}).filter(o=>o.url);
+            if (!norm.length) return [];
+            let candidates = norm.filter(o=> !isExcludedLabel(o.label));
+            if (!candidates.length) candidates = norm;
+            const score = (o)=>{
+              const u=o.url; const l=u.toLowerCase();
+              if (isExcludedLabel(o.label)) return -50;
+              if (l.includes('youtu.be')||l.includes('youtube.com')) return 100;
+              if (l.includes('drive.google.com') && isFileUrl(u)) return 90;
+              if (l.includes('drive.google.com') && isGDriveFolder(u)) return 75;
+              if (/tiktok\.com\/@[^/]+\/video\/\d+/.test(l) || /\/video\/\d+/.test(l)) return 80;
+              if (l.includes('tiktok.com')) return 20;
+              if (l.includes('instagram.com')) return 70;
+              if (l.includes('facebook.com')||l.includes('fb.watch')) return 70;
+              if (l.startsWith('http')) return 50;
+              return 0;
+            };
+            return candidates.map(o=> ({...o, _score: score(o)})).sort((a,b)=> b._score - a._score);
+          };
+          const checkTooLarge = (url, limitMB=500)=>{
+            try {
+              const limit = limitMB*1024*1024;
+              // pakai yt-dlp --dump-json --skip-download untuk cek filesize; timeout 12s
+              const PY2 = process.env.PY || PY || 'python3';
+              // GDrive dan YouTube sama: coba dump-json
+              const args = ['-m','yt_dlp','--dump-json','--skip-download','--no-warnings','--no-playlist', url];
+              // tambah cookies jika ada
+              const cookCandidates = [require('path').join(ROOT,'cookies.txt'), require('path').join(ROOT,'output','cookies.txt')];
+              let cook = null; for (const c of cookCandidates) { try { if (require('fs').existsSync(c) && require('fs').statSync(c).size>0) { cook=c; break; } } catch{} }
+              if (cook) args.splice(args.length-1,0,'--cookies',cook);
+              // deno jika ada (untuk youtube)
+              try { const _dp = require('child_process').execFileSync(PY2, ['-c','from utils.helpers import get_deno_path;import pathlib;print(get_deno_path() or "")'], {encoding:'utf-8', timeout:4000, cwd: ROOT}).trim(); if (_dp) { /* js_runtimes handled via .netrc? yt-dlp auto? skip */ } } catch {}
+              const out = require('child_process').execFileSync(PY2, args, {encoding:'utf-8', timeout:12000, maxBuffer:1024*1024*4});
+              const info = JSON.parse(out);
+              let sz = info.filesize || info.filesize_approx || 0;
+              if (!sz && Array.isArray(info.formats)) {
+                try { sz = Math.max(...info.formats.map(f=> f.filesize || f.filesize_approx || 0)); } catch {}
+              }
+              let dur = info.duration || 0;
+              if (sz && sz > limit) return { too:true, size: sz, pretty: (sz/1024/1024).toFixed(1)+' MB', duration: dur };
+              return { too:false, duration: dur };
+            } catch(e) {
+              // jika dump-json gagal (misal GDrive private), jangan blok - biarkan fallback handle, tapi coba HEAD untuk GDrive
+              try {
+                if (/drive\.google\.com/.test(String(url))) {
+                  // HEAD via python requests cepat (tanpa yt-dlp) - optional, skip jika gagal
+                }
+              } catch {}
+            }
+            return { too:false };
+          };
+          (async ()=>{
+            try {
+            const brief = JSON.parse(fs.readFileSync(path.join(sessionDir, 'campaign_brief.json'), 'utf8'));
+            let _minDur = 0, _maxDur = 0;
+            try { const _ab = aiBrief || JSON.parse(fs.readFileSync(path.join(sessionDir, 'ai_brief.json'), 'utf8')); _minDur = parseInt(_ab.duration_min || 0, 10) || 0; _maxDur = parseInt(_ab.duration_max || 0, 10) || 0; } catch {}
+            const _fltMin = _minDur > 0 ? _minDur : 15;
+            const _fltMax = _maxDur > 0 ? _maxDur : 90;
+            _allSources = (brief.source_links || []).map(s=> typeof s==='string' ? {url:s,label:''} : {url:(s.url||s),label:s.label||''}).filter(x=> x && x.url);
+            if (!_allSources.length && j.campaign && j.campaign.source_links) {
+              _allSources = (j.campaign.source_links || []).map(s=> typeof s==='string' ? {url:s,label:''} : {url:(s.url||s),label:s.label||''}).filter(x=> x && x.url);
+            }
+            if (!_allSources.length) {
+              try { const sd0 = JSON.parse(fs.readFileSync(path.join(sessionDir, 'session_data.json'), 'utf8')); if (sd0.url) _allSources = [{url: sd0.url, label: ''}]; } catch {}
+            }
+            // satu URL satu sesi: stray manual (tanpa campaign, tanpa klip) dengan URL sama digabung ke sesi campaign ini
+            try {
+              const _others = _listSessions().filter(s => s.id !== sessionId && s.url);
+              const _seenSrc = new Set();
+              for (const _s of _allSources) {
+                const _u = _s && _s.url;
+                if (!_u || _seenSrc.has(canonUrl(_u))) continue;
+                _seenSrc.add(canonUrl(_u));
+                const _dup = _others.find(s => { try { return canonUrl(s.url) === canonUrl(_u); } catch { return false; } });
+                if (_dup && !_dup.has_campaign && !(_dup.total > 0)) {
+                  try { fs.rmSync(path.join(SESSIONS, _dup.id), { recursive: true, force: true }); invalidateSessions(); } catch {}
+                  try { fs.appendFileSync(logPath, `[INFO] Stray manual ${_dup.id} (URL sama) digabung ke ${sessionId}\n`); } catch {}
+                } else if (_dup) {
+                  try { fs.appendFileSync(logPath, `[WARN] URL ${_u.slice(0,60)} juga dipakai sesi ${_dup.id} (ada campaign/klip, dibiarkan)\n`); } catch {}
+                }
+              }
+            } catch {}
+            const ranked = getRanked(_allSources);
+            if (ranked.length) {
+              try { fs.appendFileSync(logPath, `[INFO] Sources ranked ${ranked.length}: ${ranked.map(r=> r.label||r.url.slice(0,40)+' score='+r._score).join(' | ').slice(0,400)}\n`); } catch {}
+            }
+            // --- Multi-source collect: semua url viable (file langsung + expand folder), max 8 ---
+            let _pool = [];
+            const _seen = new Set();
+            const _pushUrl = (url, label, score, dur)=>{ if (!url || _seen.has(url)) return; _seen.add(url); _pool.push({ url, label: label||'', score: (score==null?50:score), dur: dur||0 }); };
+            for (const cand of ranked) {
+              const u = cand.url;
+              if (isGDriveFolder(u)) {
+                try { fs.appendFileSync(logPath, `[INFO] Folder detected, expanding: ${cand.label||''} ${u.slice(0,70)}\n`); } catch {}
+                const expanded = tryExpandFolder(u);
+                if (!expanded.length) { try { fs.appendFileSync(logPath, `[WARN] Folder ${cand.label||u.slice(0,40)} kosong/private, skip\n`); } catch {} continue; }
+                for (const eu of expanded) {
+                  if (isExcludedLabel(String(eu||''))) continue;
+                  let dEu = 0;
+                  if (/drive\.google\.com/.test(String(eu))) {
+                    try {
+                      const chk2 = checkTooLarge(eu, 500);
+                      if (chk2.too) { try { fs.appendFileSync(logPath, `[SKIP] Expanded file besar ${chk2.pretty} (>500 MB) skip: ${eu.slice(0,70)}\n`); } catch {} continue; }
+                      dEu = chk2.duration || 0;
+                    } catch {}
+                  }
+                  _pushUrl(eu, cand.label||'folder', cand._score, dEu);
+                }
+                try { fs.appendFileSync(logPath, `[INFO] Folder expanded ${expanded.length} files -> pool=${_pool.length}\n`); } catch {}
+              } else {
+                if (isExcludedLabel(cand.label) && ranked.length>1) continue;
+                let dU = 0;
+                if (/drive\.google\.com/.test(String(u))) {
+                  try {
+                    const chk = checkTooLarge(u, 500);
+                    if (chk.too) { try { fs.appendFileSync(logPath, `[SKIP] File besar ${chk.pretty} (>500 MB) - diskusi dulu, skip: ${cand.label||''} ${u.slice(0,70)}\n`); } catch {} continue; }
+                    dU = chk.duration || 0;
+                  } catch {}
+                }
+                _pushUrl(u, cand.label||'', cand._score, dU);
+              }
+            }
+            if (!_pool.length && ranked.length) {
+              const candsF = ranked.filter(r=> isFileUrl(r.url) && !isExcludedLabel(r.label));
+              for (const r of (candsF.length? candsF : ranked.filter(r=> isFileUrl(r.url)))) {
+                if (/drive\.google\.com/.test(String(r.url))) {
+                  try { const chkF = checkTooLarge(r.url, 500); if (chkF.too) continue; } catch {}
+                }
+                _pushUrl(r.url, r.label||'', r._score, 0);
+              }
+              if (!_pool.length && ranked.length && !/drive\.google\.com/.test(String(ranked[0].url))) _pushUrl(ranked[0].url, ranked[0].label||'', ranked[0]._score, 0);
+            }
+            // prefer durasi >= minDur, lalu score tertinggi; max 8 sumber
+            _pool.sort((a,b)=>{
+              const aShort = (_minDur>0 && a.dur>0 && a.dur<_minDur) ? 1 : 0;
+              const bShort = (_minDur>0 && b.dur>0 && b.dur<_minDur) ? 1 : 0;
+              if (aShort!==bShort) return aShort-bShort;
+              return (b.score||0)-(a.score||0);
+            });
+            const sourceUrls = _pool.slice(0, 8);
+            try { fs.appendFileSync(logPath, `[INFO] Multi-source ${sourceUrls.length} urls parallel\n`); } catch {}
+            sourceUrl = (sourceUrls[0] && sourceUrls[0].url) || '';
+            if (!sourceUrls.length) {
+              const err = 'Tidak ada source video di campaign ini (source_links kosong)';
+              try { fs.appendFileSync(logPath, `\n[ERROR] ${err}\n`); } catch {}
+              job.code = 1; job.stage = 'failed'; job.finishedAt = Date.now();
+              try { fs.writeFileSync(resultFile, JSON.stringify({ ok: false, stage: 'highlight', error: err })); } catch {}
+              return;
+            }
+            try {
+              const sdPath = path.join(sessionDir, 'session_data.json');
+              if (fs.existsSync(sdPath)) {
+                let sd = JSON.parse(fs.readFileSync(sdPath, 'utf8'));
+                sd.campaign = sd.campaign || {};
+                sd.campaign.preset = preset;
+                sd.campaign.num_clips = numClips;
+                sd.preset = preset;
+                fs.writeFileSync(sdPath, JSON.stringify(sd, null, 2));
+              }
+            } catch {}
+            // --- Paralel phase1_create: tiap source -> workDir isolasi (_work_i), pool max 3 ---
+            const runOneSource = (src, idx)=>{
+              return new Promise((resolve)=>{
+                const workDir = path.join(sessionDir, `_work_${idx}`);
+                const tmpResult = `${resultFile}.work${idx}.json`;
+                try { fs.mkdirSync(workDir, { recursive: true }); } catch {}
+                try { fs.appendFileSync(logPath, `[INFO] Source ${idx+1}/${sourceUrls.length} start: ${(src.label||'').slice(0,40)} ${src.url.slice(0,80)} -> _work_${idx}\n`); } catch {}
+                let child;
+                try {
+                  child = spawn(PY, [path.join(__dirname, 'phase1_create.py'), String(src.url), String(numClips), tmpResult, workDir], { env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
+                } catch(e) { resolve({ ok:false, url: src.url, label: src.label, workDir, highlights: [], error: String(e.message||e) }); return; }
+                job.procs = job.procs || []; job.procs.push(child); job.proc = child;
+                const outs = fs.createWriteStream(logPath, { flags: 'a' });
+                try { child.stdout.pipe(outs); child.stderr.pipe(outs); } catch {}
+                child.on('close', (c)=>{
+                  try { outs.end(); } catch {}
+                  try { job.procs = (job.procs||[]).filter(p=> p!==child); } catch {}
+                  let hl = [];
+                  let vinfo = null;
+                  try {
+                    const sdp = path.join(workDir, 'session_data.json');
+                    if (fs.existsSync(sdp)) { const d0 = JSON.parse(fs.readFileSync(sdp,'utf8')); if (Array.isArray(d0.highlights)) hl = d0.highlights; vinfo = d0.video_info || null; }
+                  } catch {}
+                  if (!hl.length) {
+                    try {
+                      const hp = path.join(workDir, 'highlights.json');
+                      if (fs.existsSync(hp)) { const h0 = JSON.parse(fs.readFileSync(hp,'utf8')); hl = Array.isArray(h0) ? h0 : (h0.highlights||[]); }
+                    } catch {}
+                  }
+                  try { fs.appendFileSync(logPath, `[INFO] Source ${idx+1}/${sourceUrls.length} done ${hl.length} highlights${c!==0?(' (exit '+c+')'):''}\n`); } catch {}
+                  resolve({ ok: hl.length>0, url: src.url, label: src.label, workDir, highlights: hl, video_info: vinfo, error: c!==0?('exit '+c):null });
+                });
+                child.on('error', (e)=>{ try { outs.end(); } catch {} resolve({ ok:false, url: src.url, label: src.label, workDir, highlights: [], error: String(e.message||e) }); });
+              });
+            };
+            const _results = new Array(sourceUrls.length);
+            let _next = 0;
+            const _workers = Array.from({ length: Math.min(5, sourceUrls.length) }, async ()=>{
+              while (_next < sourceUrls.length) { const i = _next++; _results[i] = await runOneSource(sourceUrls[i], i); }
+            });
+            await Promise.all(_workers);
+            // --- Merge highlights: tag source, filter durasi, dedup overlap per-source, sort virality ---
+            const parseTs = (t)=>{
+              if (t==null) return NaN;
+              if (typeof t==='number') return t;
+              const s = String(t).trim().replace(',', '.');
+              if (/^\d+(\.\d+)?$/.test(s)) return parseFloat(s);
+              const parts = s.split(':');
+              let sec = 0;
+              for (const p of parts) { sec = sec*60 + parseFloat(p); }
+              return sec;
+            };
+            let mergedHighlights = [];
+            let firstVideoInfo = null;
+            _results.forEach((r, i)=>{
+              if (!r) return;
+              if (r.video_info && !firstVideoInfo) firstVideoInfo = r.video_info;
+              (r.highlights||[]).forEach(h=>{
+                if (!h || typeof h!=='object') return;
+                h.source_url = r.url;
+                h.source_label = r.label || `source_${i+1}`;
+                h.source_index = i;
+                mergedHighlights.push(h);
+              });
+            });
+            mergedHighlights = mergedHighlights.filter(h=>{
+              const s = parseTs(h.start_time ?? h.start);
+              const e = parseTs(h.end_time ?? h.end);
+              if (!isFinite(s) || !isFinite(e) || e<=s) return false;
+              const d = e - s;
+              h.duration_seconds = Math.round(d*10)/10;
+              return d >= _fltMin && d <= _fltMax;
+            });
+            {
+              const bySrc = new Map();
+              mergedHighlights.forEach(h=>{ const k = h.source_url||('src'+(h.source_index??'')); if (!bySrc.has(k)) bySrc.set(k, []); bySrc.get(k).push(h); });
+              const kept = [];
+              for (const arr of bySrc.values()) {
+                arr.sort((a,b)=> (b.virality_score||0)-(a.virality_score||0));
+                const acc = [];
+                for (const h of arr) {
+                  const s = parseTs(h.start_time ?? h.start), e = parseTs(h.end_time ?? h.end);
+                  let ov = false;
+                  for (const k of acc) {
+                    const ks = parseTs(k.start_time ?? k.start), ke = parseTs(k.end_time ?? k.end);
+                    if (s < ke && ks < e) { ov = true; break; }
+                  }
+                  if (!ov) acc.push(h);
+                }
+                kept.push(...acc);
+              }
+              mergedHighlights = kept;
+            }
+            mergedHighlights.forEach(h=>{ if (h.virality_score==null) h.virality_score = 5; else { const v = parseFloat(h.virality_score); h.virality_score = isFinite(v)?v:5; } });
+            mergedHighlights.sort((a, b) => (b.virality_score || 0) - (a.virality_score || 0));
+            const count = mergedHighlights.length;
+            job.count = count;
+            try {
+              const sdPathM = path.join(sessionDir, 'session_data.json');
+              let base = {};
+              try { if (fs.existsSync(sdPathM)) base = JSON.parse(fs.readFileSync(sdPathM,'utf8')); } catch {}
+              base.session_dir = sessionDir;
+              base.url = sourceUrls[0].url;
+              base.video_info = firstVideoInfo || base.video_info || { title: 'Unknown', channel: 'Unknown' };
+              base.highlights = mergedHighlights;
+              base.status = 'highlights_ready';
+              base.campaign = base.campaign || {};
+              base.campaign.preset = preset;
+              base.campaign.num_clips = numClips;
+              base.campaign.multi_source = { count, sources: sourceUrls.map((s,i)=>({ index:i, url:s.url, label:s.label||'', work_dir: `_work_${i}` })) };
+              try { if (brief && brief.source_links) base.campaign.source_links = brief.source_links; } catch {}
+              base.preset = preset;
+              if (aiBrief) base.ai_brief = aiBrief;
+              if (bgmPath) base.bgm_path = bgmPath;
+              if (!base.created_at) base.created_at = new Date().toISOString();
+              fs.writeFileSync(sdPathM, JSON.stringify(base, null, 2));
+              try { fs.writeFileSync(path.join(sessionDir, 'highlights.json'), JSON.stringify(mergedHighlights, null, 2)); } catch {}
+              try { fs.appendFileSync(logPath, `[INFO] Merged ${count} highlights dari ${_results.filter(r=>r&&r.ok).length}/${sourceUrls.length} sumber sukses -> session_data.json\n`); } catch {}
+            } catch(e) { try { fs.appendFileSync(logPath, `[WARN] Merge write gagal: ${String(e.message||e).slice(0,150)}\n`); } catch {} }
+            try { fs.writeFileSync(resultFile, JSON.stringify({ ok: true, stage: 'highlight', session_id: sessionId, session_dir: sessionDir, count, sources: sourceUrls.length })); } catch {}
+            if (!count) {
+              job.code = 1; job.stage = 'failed'; job.finishedAt = Date.now();
+              const errAll = 'Semua sumber gagal / tidak ada highlight viable (merged kosong)';
+              try { fs.appendFileSync(logPath, `\n[ERROR] ${errAll}\n`); } catch {}
+              try { fs.writeFileSync(resultFile, JSON.stringify({ ok: false, stage: 'highlight', error: errAll })); } catch {}
+              return;
+            }
+            // --- Hashtag/hook enrichment: inject hashtags_required + suggested ke session_data highlights captions ---
+            try {
+              if (aiBrief && (aiBrief.hashtags_required||aiBrief.hashtags_suggested)) {
+                const sdPath2 = path.join(sessionDir, 'session_data.json');
+                if (fs.existsSync(sdPath2)) {
+                  let sd2 = JSON.parse(fs.readFileSync(sdPath2, 'utf8'));
+                  const reqTags = (aiBrief.hashtags_required||[]).join(' ');
+                  const sugTags = (aiBrief.hashtags_suggested||[]).slice(0,3).join(' ');
+                  const allTags = [reqTags, sugTags].filter(Boolean).join(' ').trim();
+                  const hook = aiBrief.hook_wajib || '';
+                  if (sd2.highlights && Array.isArray(sd2.highlights)) {
+                    sd2.highlights.forEach(h=>{
+                      if (allTags) h.hashtags = allTags;
+                      if (hook && h.timed_title && !String(h.timed_title).toLowerCase().includes(String(hook).toLowerCase().slice(0,12))) {
+                        h.hook_wajib = hook;
+                      }
+                      h.brief_hashtags_required = aiBrief.hashtags_required||[];
+                      h.brief_hashtags_suggested = aiBrief.hashtags_suggested||[];
+                    });
+                    sd2.ai_brief = aiBrief;
+                    sd2.bgm_path = bgmPath || null;
+                    fs.writeFileSync(sdPath2, JSON.stringify(sd2, null, 2));
+                    try { fs.appendFileSync(logPath, `[INFO] Hashtags injected ke ${sd2.highlights.length} highlights: ${allTags.slice(0,100)}\n`); } catch {}
+                  }
+                }
+              }
+            } catch(e) { try { fs.appendFileSync(logPath, `[WARN] Hashtag inject gagal: ${String(e.message||e).slice(0,150)}\n`); } catch {} }
+            if (!autoRender) {
+              job.code = 0; job.finishedAt = Date.now(); job.stage = 'done';
+              try { fs.writeFileSync(resultFile, JSON.stringify({ ok: true, stage: 'done', session_id: sessionId, session_dir: sessionDir, count, rendered: 0, sources: sourceUrls.length })); } catch {}
+              invalidateSessions();
+              return;
+            }
+            job.stage = 'render';
+            try { fs.appendFileSync(logPath, `\n[INFO] Highlight OK ${count} clips (multi-source ${sourceUrls.length}), auto-render top ${topN} preset=${preset}\n`); } catch {}
+            mergedHighlights.sort((a, b) => (b.virality_score || 0) - (a.virality_score || 0));
+            const selIdx = mergedHighlights.slice(0, topN).map((_, i) => i);
+            if (!selIdx.length) {
+              job.code = 0; job.stage = 'done'; job.finishedAt = Date.now();
+              try { fs.writeFileSync(resultFile, JSON.stringify({ ok: true, stage: 'done', session_id: sessionId, session_dir: sessionDir, count, rendered: 0 })); } catch {}
+              invalidateSessions();
+              return;
+            }
+            const selStr = selIdx.join(',');
+            const env = { ...process.env, SELECTED: selStr, ADD_HOOK: '1', ADD_CAPS: '1', PRESET: preset, PYTHONIOENCODING: 'utf-8' };
+            if (bgmPath && fs.existsSync(bgmPath)) { env.BGM_PATH = bgmPath; try { fs.appendFileSync(logPath, `[INFO] Render akan pakai backsound ${bgmPath}\n`); } catch {} }
+            if (aiBrief && aiBrief.hashtags_required) { try { env.HASHTAGS_REQ = (aiBrief.hashtags_required||[]).join(' '); env.HASHTAGS_SUG = (aiBrief.hashtags_suggested||[]).join(' '); } catch {} }
+            const renderLog = path.join(sessionDir, 'process.log');
+            try { fs.mkdirSync(path.dirname(renderLog), { recursive: true }); } catch {}
+            try { fs.appendFileSync(renderLog, `\n===== auto-render start ${new Date().toISOString()} preset=${preset} selected=${selStr} =====\n`); } catch {}
+            const procChild = spawn(PY, [path.join(__dirname, 'process_session.py'), sessionDir], { env });
+            job.proc = procChild; job.procs = [procChild];
+            await new Promise((resolve)=>{
+              const outRender = fs.createWriteStream(renderLog, { flags: 'a' });
+              const campAppend = fs.createWriteStream(logPath, { flags: 'a' });
+              procChild.stdout.on('data', d => { try { outRender.write(d); campAppend.write(d); } catch {} });
+              procChild.stderr.on('data', d => { try { outRender.write(d); campAppend.write(d); } catch {} });
+              procChild.on('close', code3 => {
+                try { outRender.end(); campAppend.end(); } catch {}
+                job.code = code3; job.finishedAt = Date.now();
+                if (code3 === 0) {
+                  job.stage = 'done';
+                  try {
+                    const sdFinal = JSON.parse(fs.readFileSync(path.join(sessionDir, 'session_data.json'), 'utf8'));
+                    const clipsCount = (sdFinal.highlights || []).length;
+                    let renderedFiles = 0;
+                    try { renderedFiles = fs.readdirSync(path.join(sessionDir, 'clips')).filter(f => fs.statSync(path.join(sessionDir, 'clips', f)).isDirectory()).length; } catch {}
+                    fs.writeFileSync(resultFile, JSON.stringify({ ok: true, stage: 'done', session_id: sessionId, session_dir: sessionDir, count, rendered: selIdx.length, clips: renderedFiles }));
+                  } catch { try { fs.writeFileSync(resultFile, JSON.stringify({ ok: true, stage: 'done', session_id: sessionId, count, rendered: selIdx.length })); } catch {} }
+                  invalidateSessions();
+                } else {
+                  job.stage = 'failed';
+                  try { fs.writeFileSync(resultFile, JSON.stringify({ ok: false, stage: 'render', error: `Render gagal code ${code3}`, session_id: sessionId, count })); } catch {}
+                  try { fs.appendFileSync(logPath, `\n[ERROR] Render failed code ${code3}\n`); } catch {}
+                }
+                resolve();
+              });
+            });
+            } catch(e) {
+              job.code = 1; job.stage = 'failed'; job.finishedAt = Date.now();
+              try { fs.appendFileSync(logPath, `\n[ERROR] Multi-source highlight gagal: ${String(e.message||e).slice(0,400)}\n`); } catch {}
+              try { fs.writeFileSync(resultFile, JSON.stringify({ ok: false, stage: 'highlight', error: String(e.message||e).slice(0,400) })); } catch {}
+            }
+          })().catch(e=>{
+            job.code = 1; job.stage = 'failed'; job.finishedAt = Date.now();
+            try { fs.appendFileSync(logPath, `\n[ERROR] Multi-source fatal: ${String(e.message||e).slice(0,300)}\n`); } catch {}
+            try { fs.writeFileSync(resultFile, JSON.stringify({ ok: false, stage: 'highlight', error: String(e.message||e).slice(0,300) })); } catch {}
+          });
+
+        });
+        json(res, 200, { ok: true, started: true, slug, campId: slug, session_id: `kc_${slug}` });
+      });
+      return;
+    }
     // GET /api/campaign/auto/status/:id (+ alias ai-create)
     if ((p.startsWith('/api/campaign/auto/status/') || p.startsWith('/api/campaign/ai-create/status/')) && req.method === 'GET') {
       const campId = p.split('/').filter(Boolean).pop();
@@ -1507,6 +2315,26 @@ const server = http.createServer((req, res) => {
       job.code = 130; job.finishedAt = Date.now(); job.stage = 'cancelled';
       try { fs.appendFileSync(job.logPath, '\n[CANCELLED by user]\n'); } catch {}
       return json(res, 200, { ok: true, cancelled: true, campId });
+    }
+    // GET /api/konten/auto/status/:slug (mirror campaign chain)
+    if (p.startsWith('/api/konten/auto/status/') && req.method === 'GET') {
+      const slug = p.split('/').filter(Boolean).pop();
+      const job = KONTEN_JOBS.get(slug);
+      if (!job) return json(res, 404, { error: 'no job', slug, campId: slug });
+      let result = null;
+      try { if (job.code !== undefined && fs.existsSync(job.resultFile)) result = JSON.parse(fs.readFileSync(job.resultFile, 'utf8')); } catch {}
+      const log = job.logPath ? tailFile(job.logPath, 12000) : '';
+      return json(res, 200, { slug, campId: slug, stage: job.stage, running: job.code === undefined, code: job.code, startedAt: job.startedAt, finishedAt: job.finishedAt || null, elapsed_s: Math.round(((job.code !== undefined && job.finishedAt ? job.finishedAt : Date.now()) - job.startedAt) / 1000), count: job.count || 0, session_id: job.session_id, log, progress: parseOverall(log), result });
+    }
+    // POST /api/konten/auto/cancel/:slug (mirror campaign chain)
+    if (p.startsWith('/api/konten/auto/cancel/') && req.method === 'POST') {
+      const slug = p.split('/').filter(Boolean).pop();
+      const job = KONTEN_JOBS.get(slug);
+      if (!job || job.code !== undefined) return json(res, 404, { error: 'Tidak ada job berjalan', slug, campId: slug });
+      try { const _toKill = (job.procs && job.procs.length ? job.procs : (job.proc ? [job.proc] : [])); _toKill.forEach(pr=>{ try{ if(!pr.killed){ try{ process.kill(-pr.pid,'SIGKILL'); }catch{ try{ pr.kill('SIGKILL'); }catch{} } } }catch{} }); } catch {}
+      job.code = 130; job.finishedAt = Date.now(); job.stage = 'cancelled';
+      try { fs.appendFileSync(job.logPath, '\n[CANCELLED by user]\n'); } catch {}
+      return json(res, 200, { ok: true, cancelled: true, slug, campId: slug });
     }
 
     // GET/POST /api/sessions/:session/subtitle - ambil & simpan editan subtitle SRT
@@ -2220,6 +3048,10 @@ print(json.dumps(out))`;
         let o = {};
         try { o = JSON.parse(body || '{}'); } catch {}
         if (!o.url || !/^https?:\/\//.test(o.url)) return json(res, 400, { error: 'URL tidak valid' });
+        try {
+          const dup = _listSessions().find(s => s.url && canonUrl(s.url) === canonUrl(String(o.url)));
+          if (dup) return json(res, 409, { error: 'URL sudah dipakai sesi ' + dup.id, session_id: dup.id });
+        } catch {}
         // ponytail: log per-run biar debug create hanya run ini (simpan 10 terakhir)
         const logPath = path.join(ROOT, 'output', `create_phase1_${Date.now()}.log`);
         try {
@@ -2250,6 +3082,87 @@ print(json.dumps(out))`;
         progress: j && j.logPath ? parseOverall(tailFile(j.logPath)) : null,
         result,
       });
+    }
+    // POST /api/create/raw - non-youtube: download mentahan saja 100% (tanpa highlight/AI/efek)
+    if (p === '/api/create/raw' && req.method === 'POST') {
+      let body = '';
+      req.on('data', c => body += c);
+      req.on('end', () => {
+        let o = {};
+        try { o = JSON.parse(body || '{}'); } catch {}
+        const url = String(o.url || '').trim();
+        if (!url || !/^https?:\/\//.test(url)) return json(res, 400, { error: 'URL tidak valid' });
+        try {
+          const dup = _listSessions().find(s => s.url && canonUrl(s.url) === canonUrl(url));
+          if (dup) return json(res, 409, { error: 'URL sudah dipakai sesi ' + dup.id, session_id: dup.id });
+        } catch {}
+        const sid = 'tk_raw_' + Date.now().toString(36) + Math.floor(Math.random()*1e4).toString(36);
+        const sessDir = path.join(SESSIONS, sid);
+        try {
+          fs.mkdirSync(path.join(sessDir, '_temp'), { recursive: true });
+          fs.writeFileSync(path.join(sessDir, 'session_data.json'), JSON.stringify({
+            session_id: sid, url, video_info: { title: url.slice(0,80), channel: '' },
+            highlights: [], status: 'downloading', raw_only: true, created_at: new Date().toISOString()
+          }, null, 2));
+          invalidateSessions();
+        } catch (e) { return json(res, 500, { error: 'gagal bikin sesi: ' + String(e.message||e).slice(0,200) }); }
+        const logPath = path.join(sessDir, 'raw.log');
+        try { fs.appendFileSync(logPath, '===== raw create start ' + new Date().toISOString() + ' url=' + url.slice(0,100) + ' =====\n'); } catch {}
+        const out = fs.createWriteStream(logPath, { flags: 'a' });
+        const resultFile = path.join(ROOT, 'output', '.raw_result_' + sid + '_' + Date.now() + '.json');
+        let child;
+        try { child = spawn(PY, [path.join(__dirname, 'redownload_source.py'), sessDir, url, '0'], { env: { ...process.env, PYTHONIOENCODING: 'utf-8' } }); }
+        catch (e) { try { out.end(); } catch {} return json(res, 500, { error: String(e.message||e).slice(0,200) }); }
+        child.stdout.pipe(out); child.stderr.pipe(out);
+        const job = { proc: child, code: undefined, startedAt: Date.now(), resultFile, logPath, url, session_id: sid, sessionDir: sessDir };
+        RAW_JOBS.set(sid, job);
+        child.on('close', code => {
+          job.code = code; job.finishedAt = Date.now();
+          try { out.end(); } catch {}
+          try {
+            const sd = JSON.parse(fs.readFileSync(path.join(sessDir, 'session_data.json'), 'utf8'));
+            const rv = findRawVideo(sessDir);
+            if (code === 0 && rv) {
+              let vinfo = sd.video_info || {};
+              try {
+                const log = tailFile(logPath, 6000);
+                const m = log.match(/\{[^{}]*"video_info"[^{}]*\}/);
+                if (m) { const pj = JSON.parse(m[0]); if (pj.video_info && pj.video_info.title) vinfo = pj.video_info; }
+              } catch {}
+              sd.video_info = vinfo; sd.status = 'raw_ready';
+              try { fs.writeFileSync(resultFile, JSON.stringify({ ok: true, session_id: sid, session_dir: sessDir })); } catch {}
+            } else {
+              sd.status = 'error'; sd.error = 'Download mentahan gagal (exit ' + code + ')';
+              try { fs.writeFileSync(resultFile, JSON.stringify({ ok: false, session_id: sid, error: sd.error })); } catch {}
+            }
+            fs.writeFileSync(path.join(sessDir, 'session_data.json'), JSON.stringify(sd, null, 2));
+            invalidateSessions();
+          } catch {}
+        });
+        json(res, 200, { ok: true, started: true, session_id: sid });
+      });
+      return;
+    }
+    // GET /api/create/raw/status/:session
+    {
+      const mRawSt = p.match(/^\/api\/create\/raw\/status\/([^/]+)$/);
+      if (mRawSt) {
+        const sid = safe(mRawSt[1]);
+        const job = RAW_JOBS.get(sid);
+        let result = null;
+        try { if (job && job.code !== undefined && fs.existsSync(job.resultFile)) result = JSON.parse(fs.readFileSync(job.resultFile, 'utf8')); } catch {}
+        let log = '';
+        try { log = tailFile(path.join(SESSIONS, sid, 'raw.log'), 6000); } catch {}
+        if (!log && job && job.logPath) { try { log = tailFile(job.logPath, 6000); } catch {} }
+        return json(res, 200, {
+          running: !!(job && job.code === undefined),
+          code: job ? job.code : null,
+          url: job ? job.url : null,
+          session_id: sid,
+          elapsed_s: job ? Math.round(((job.code !== undefined && job.finishedAt ? job.finishedAt : Date.now()) - job.startedAt) / 1000) : null,
+          log, progress: parseOverall(log), result,
+        });
+      }
     }
     // POST /api/create/cancel - hentikan analisis berjalan
     if (p === '/api/create/cancel' && req.method === 'POST') {
@@ -2603,6 +3516,7 @@ print(json.dumps(out))`;
         else if (kind === 'refind') { job = REFIND_JOBS.get(qs); label = `re-find ${qs}`; }
         else if (kind === 'process') { job = PROCESS_JOBS.get(qs); label = `process ${qs}`; }
         else if (kind === 'redownload') { job = REDOWNLOAD_JOBS.get(qs); label = `redownload ${qs}`; }
+        else if (kind === 'raw') { job = RAW_JOBS.get(qs); label = `raw ${qs}`; }
         else if (kind === 'render') { job = RENDER_JOBS.get(`${qs}/${qc}`); label = `render ${qs}/${qc}`; }
         else if (kind === 'campaign') { 
           let campId = qs.startsWith('tk_') ? qs.slice(3) : qs;
@@ -2641,12 +3555,14 @@ print(json.dumps(out))`;
       }
       for (const [sid, j] of REFIND_JOBS) jobs.push({ kind: 'refind', type: '🔁 Re-find', session: sid, detail: '', running: j.code === undefined, code: j.code, elapsed_s: Math.round(((j.code !== undefined && j.finishedAt ? j.finishedAt : Date.now()) - j.startedAt) / 1000), logPath: path.join(SESSIONS, sid, 'refind.log') });
       for (const [sid, j] of PROCESS_JOBS) jobs.push({ kind: 'process', type: '🎬 Process', session: sid, detail: '', running: j.code === undefined, code: j.code, elapsed_s: Math.round(((j.code !== undefined && j.finishedAt ? j.finishedAt : Date.now()) - j.startedAt) / 1000), logPath: path.join(SESSIONS, sid, 'process.log') });
+      for (const [sid, j] of RAW_JOBS) jobs.push({ kind: 'raw', type: '⬇️ Raw Mentahan', session: sid, detail: (j.url||'').slice(0,60), running: j.code === undefined, code: j.code, elapsed_s: Math.round(((j.code !== undefined && j.finishedAt ? j.finishedAt : Date.now()) - j.startedAt) / 1000), logPath: path.join(SESSIONS, sid, 'raw.log') });
       for (const [sid, j] of REDOWNLOAD_JOBS) jobs.push({ kind: 'redownload', type: '⬇️ Redownload', session: sid, detail: `#${j.index} ${(j.url||'').slice(0,60)}`, running: j.code === undefined, code: j.code, elapsed_s: Math.round(((j.code !== undefined && j.finishedAt ? j.finishedAt : Date.now()) - j.startedAt) / 1000), logPath: path.join(SESSIONS, sid, 'redownload.log') });
       for (const [key, j] of RENDER_JOBS) {
         const [sid, clip] = key.split('/');
         jobs.push({ kind: 'render', type: '⚙️ Render', session: sid, detail: clip, running: j.code === undefined, code: j.code, elapsed_s: Math.round(((j.code !== undefined && j.finishedAt ? j.finishedAt : Date.now()) - j.startedAt) / 1000), logPath: path.join(SESSIONS, sid, 'clips', clip, 'render.log') });
       }
       for (const [campId, j] of CAMPAIGN_JOBS) jobs.push({ kind: 'campaign', type: '🚀 Campaign Auto', session: j.session_id || `tk_${campId}`, detail: `${campId} - ${j.stage} ${j.preset || ''}`.trim(), running: j.code === undefined, code: j.code, elapsed_s: Math.round(((j.code !== undefined && j.finishedAt ? j.finishedAt : Date.now()) - j.startedAt) / 1000), logPath: j.logPath });
+    for (const [kslug, j] of KONTEN_JOBS) jobs.push({ kind: 'konten', type: 'Konten Auto', session: j.session_id || `kc_${kslug}`, detail: `${kslug} - ${j.stage} ${j.preset || ''}`.trim(), running: j.code === undefined, code: j.code, elapsed_s: Math.round(((j.code !== undefined && j.finishedAt ? j.finishedAt : Date.now()) - j.startedAt) / 1000), logPath: j.logPath });
 
       for (const j of jobs) {
         try { j.last_line = lastLogLine(j.logPath); } catch { j.last_line = ''; }
@@ -2676,6 +3592,16 @@ print(json.dumps(out))`;
           if (!job) {
             for (const [cid, cj] of CAMPAIGN_JOBS) if (cj.session_id === key) { job = cj; break; }
           }
+        else if (kind === 'konten') {
+          // qs is konten slug or kc_<slug>; support both
+          let key = qs || (qc ? qc.split('/').pop() : '');
+          let kslug = key.startsWith('kc_') ? key.slice(3) : key;
+          job = KONTEN_JOBS.get(kslug) || KONTEN_JOBS.get(key);
+          if (!job) {
+            for (const [kid, kj] of KONTEN_JOBS) if (kj.session_id === key) { job = kj; break; }
+          }
+          logPath = job && job.logPath;
+        }
           logPath = job && job.logPath;
         }
         else return json(res, 400, { error: 'bad kind' });
@@ -2687,6 +3613,154 @@ print(json.dumps(out))`;
         elapsed_s: Math.round(((job.code !== undefined && job.finishedAt ? job.finishedAt : Date.now()) - job.startedAt) / 1000),
         log: logPath ? tailFile(logPath) : '',
       });
+    }
+    // POST /api/hermes/run - suruh Hermes agent dari web (headless, hasil ke web + Telegram)
+    if (p === '/api/hermes/run' && req.method === 'POST') {
+      let body = '';
+      req.on('data', c => body += c);
+      req.on('end', () => {
+        let o = {};
+        try { o = JSON.parse(body || '{}'); } catch { return json(res, 400, { error: 'body JSON salah' }); }
+        const raw = String(o.prompt || '').trim().slice(0, 4000);
+        if (!raw) return json(res, 400, { error: 'perintah kosong' });
+        let running = 0;
+        for (const [, j] of HERMES_JOBS) if (j.code === undefined) running++;
+        if (running >= HERMES_MAX) return json(res, 409, { error: 'Hermes masih sibuk, tunggu job selesai' });
+        const id = 'h' + Date.now().toString(36);
+        const rawKey = String(o.campKey || o.camp_key || '').trim().slice(0, 120);
+        const campKey = /^[a-z]{2}:[\w\-.]{1,100}$/.test(rawKey) ? rawKey : '';
+        let th = campKey ? HERMES_THREADS.get(campKey) : null;
+        if (campKey && !th) {
+          const logPath0 = path.join(ROOT, 'output', `hermes_${campKey.replace(/[^a-z0-9]+/gi, '_')}.log`);
+          th = { msgs: [], sessionName: 'clipper-' + campKey.replace(/[^a-z0-9]+/gi, '-').slice(0, 80), logPath: logPath0, updatedAt: Date.now() };
+          HERMES_THREADS.set(campKey, th);
+          try { fs.mkdirSync(path.join(ROOT, 'output'), { recursive: true }); } catch {}
+          fs.writeFileSync(logPath0, `===== debat hermes ${campKey} ${new Date().toISOString()} =====\n\n`);
+        }
+        const logPath = th ? th.logPath : path.join(ROOT, 'output', `hermes_${id}.log`);
+        try { fs.mkdirSync(path.join(ROOT, 'output'), { recursive: true }); } catch {}
+        if (th) {
+          th.msgs.push({ role: 'user', text: raw.slice(0, 2000), at: Date.now() });
+          th.updatedAt = Date.now();
+          try { fs.appendFileSync(logPath, `\n[USER ${new Date().toISOString()}] ${raw}\n`); } catch {}
+        } else {
+          fs.writeFileSync(logPath, `===== hermes ${id} ${new Date().toISOString()} =====\n$ ${raw}\n\n`);
+        }
+        const out = fs.createWriteStream(logPath, { flags: 'a' });
+        const prompt = `Konteks: kamu dijalankan dari web Auto-Clipper v3, working dir /root/auto-clipper-v3. ${raw} Jawab ringkas, kerja langsung tanpa ceramah.`;
+        const args = ['chat', '-q', prompt, '-Q', '--max-turns', '50', '--run-budget', '1500', '--source', 'clipper-web', '--in', ROOT];
+        if (th) args.push('--continue', th.sessionName, '--create-if-missing');
+        const child = spawn(HERMES_BIN, args);
+        const job = { id, proc: child, code: undefined, startedAt: Date.now(), logPath, prompt: raw.slice(0, 200), campKey, reply: '' };
+        HERMES_JOBS.set(id, job);
+        if (campKey) { try { const ids2 = [...HERMES_THREADS.keys()]; while (ids2.length > 30) HERMES_THREADS.delete(ids2.shift()); } catch {} }
+        try {
+          const ids = [...HERMES_JOBS.keys()];
+          while (ids.length > 20) { const old = ids[0]; const oj = HERMES_JOBS.get(old); if (oj && oj.code !== undefined) { HERMES_JOBS.delete(old); ids.shift(); } else break; }
+        } catch {}
+        child.stdout.pipe(out); child.stderr.pipe(out);
+        child.on('close', code => {
+          job.code = code; job.finishedAt = Date.now(); out.end();
+          try {
+            const full = tailFile(logPath, 8000);
+            const lines = String(full || '').split('\n').map(l => l.trimEnd());
+            const cut = [];
+            for (const ln of lines) {
+              if (/^session_id:\s*\S+/i.test(ln.trim())) continue;
+              if (/^(↻\s*Resumed session|Session .* found but has no messages)/i.test(ln.trim())) continue;
+              cut.push(ln);
+            }
+            const parts = cut.join('\n').split(/\[USER\s[^\]]*\]/i);
+            let ans = (parts.length > 1 ? parts[parts.length - 1] : cut.join('\n')).replace(/===== (hermes|debat hermes).*?=====\s*/s, '').replace(/^\$\s.*\n/, '');
+            ans = ans.split('\n').filter(l => !/^Konteks: kamu dijalankan dari web Auto-Clipper/i.test(l.trim())).join('\n').trim();
+            const q0 = (job.prompt || '').trim();
+            if (q0 && ans.startsWith(q0)) ans = ans.slice(q0.length).trim();
+            if (q0 && ans.endsWith(q0)) ans = ans.slice(0, -q0.length).trim();
+            ans = ans.slice(-2000);
+            job.reply = ans;
+            if (job.campKey) {
+              const t2 = HERMES_THREADS.get(job.campKey);
+              if (t2) { t2.msgs.push({ role: 'hermes', text: ans || '(kosong)', at: Date.now() }); t2.updatedAt = Date.now(); if (t2.msgs.length > 60) t2.msgs = t2.msgs.slice(-60); }
+            }
+          } catch {}
+          try { fs.appendFileSync(logPath, `\n[EXIT ${code}]\n`); } catch {}
+          try {
+            const tail = tailFile(logPath, 3000).slice(-1200);
+            spawn(HERMES_BIN, ['send', '--to', 'telegram', `Hermes selesai (${id}, exit ${code}): ${raw.slice(0, 120)}\n${tail}`], { stdio: 'ignore', detached: true }).unref();
+          } catch {}
+        });
+        json(res, 200, { ok: true, job_id: id });
+      });
+      return;
+    }
+    // GET /api/hermes/jobs - daftar perintah Hermes
+    if (p === '/api/hermes/jobs' && req.method === 'GET') {
+      const jobs = [...HERMES_JOBS.entries()].map(([id, j]) => ({
+        id, prompt: j.prompt, running: j.code === undefined, code: j.code, campKey: j.campKey || '', reply: (j.reply || '').slice(-2000),
+        elapsed_s: Math.round(((j.code !== undefined && j.finishedAt ? j.finishedAt : Date.now()) - j.startedAt) / 1000),
+        last_line: (() => { try { return lastLogLine(j.logPath); } catch { return ''; } })(),
+      }));
+      return json(res, 200, jobs.reverse());
+    }
+    // GET /api/hermes/log?id= - log satu job
+    if (p === '/api/hermes/log' && req.method === 'GET') {
+      const id = String(u.searchParams.get('id') || '');
+      const job = HERMES_JOBS.get(id);
+      if (!job) return json(res, 404, { error: 'job tidak ditemukan' });
+      return json(res, 200, { running: job.code === undefined, code: job.code, log: tailFile(job.logPath) });
+    }
+    // GET /api/hermes/thread?campKey=tk:xxx - riwayat debat per campaign (interaktif, resume session)
+    if (p === '/api/hermes/thread' && req.method === 'GET') {
+      const ck = String(u.searchParams.get('campKey') || u.searchParams.get('camp_key') || '').trim().slice(0, 120);
+      if (!/^[a-z]{2}:[\w\-.]{1,100}$/.test(ck)) return json(res, 400, { error: 'campKey salah (cth tk:abc / kt:slug)' });
+      const t = HERMES_THREADS.get(ck) || { msgs: [], sessionName: '', logPath: null, updatedAt: 0 };
+      const running = [...HERMES_JOBS.values()].some(j => j.campKey === ck && j.code === undefined);
+      return json(res, 200, { campKey: ck, msgs: t.msgs.slice(-40), running });
+    }
+    // POST /api/hermes/thread/clear {campKey} - hapus riwayat debat satu campaign
+    if (p === '/api/hermes/thread/clear' && req.method === 'POST') {
+      let body = '';
+      req.on('data', c => body += c);
+      req.on('end', () => {
+        let o = {};
+        try { o = JSON.parse(body || '{}'); } catch {}
+        const ck = String(o.campKey || o.camp_key || '').trim().slice(0, 120);
+        HERMES_THREADS.delete(ck);
+        json(res, 200, { ok: true, cleared: ck });
+      });
+      return;
+    }
+    // GET /api/hermes/threads - daftar semua debat (campKey + pesan terakhir + running)
+    if (p === '/api/hermes/threads' && req.method === 'GET') {
+      const arr = [...HERMES_THREADS.entries()].map(([ck, t]) => {
+        const ms = Array.isArray(t.msgs) ? t.msgs : [];
+        const lastM = ms.length ? ms[ms.length - 1] : null;
+        return {
+          campKey: ck,
+          count: ms.length,
+          last: lastM ? String(lastM.text || '').slice(0, 160) : '',
+          lastRole: lastM ? lastM.role : '',
+          updatedAt: t.updatedAt || 0,
+          running: [...HERMES_JOBS.values()].some(j => j.campKey === ck && j.code === undefined),
+        };
+      }).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      return json(res, 200, { threads: arr.slice(0, 30) });
+    }
+    // POST /api/hermes/stop {id} - hentikan job
+    if (p === '/api/hermes/stop' && req.method === 'POST') {
+      let body = '';
+      req.on('data', c => body += c);
+      req.on('end', () => {
+        let o = {};
+        try { o = JSON.parse(body || '{}'); } catch {}
+        const job = HERMES_JOBS.get(String(o.id || ''));
+        if (!job) return json(res, 404, { error: 'job tidak ditemukan' });
+        if (job.code !== undefined) return json(res, 409, { error: 'job sudah selesai' });
+        try { job.proc.kill('SIGTERM'); } catch {}
+        setTimeout(() => { try { if (job.code === undefined) job.proc.kill('SIGKILL'); } catch {} }, 4000);
+        json(res, 200, { ok: true, stopped: job.id });
+      });
+      return;
     }
     // GET /api/highlights/:session - daftar highlight utk picker
     const mHl = p.match(/^\/api\/highlights\/([^/]+)$/);
@@ -2778,6 +3852,27 @@ print(json.dumps(out))`;
         if (err || !fs.existsSync(out)) return json(res, 500, { error: 'ffmpeg failed' });
         serve();
       });
+    }
+    // GET /raw-thumb/:session - thumbnail dari file mentahan (_temp/root), cached raw_thumb.jpg
+    {
+      const mRawThumb = p.match(/^\/raw-thumb\/([^/]+)$/);
+      if (mRawThumb) {
+        let sid = '';
+        try { sid = safe(mRawThumb[1]); } catch { return json(res, 400, { error: 'bad session' }); }
+        const sessDir = path.join(SESSIONS, sid);
+        if (!sessDir.startsWith(SESSIONS) || !fs.existsSync(path.join(sessDir, 'session_data.json'))) return json(res, 404, { error: 'session not found' });
+        const out = path.join(sessDir, 'raw_thumb.jpg');
+        const serve = () => { res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'max-age=86400' }); fs.createReadStream(out).pipe(res); };
+        if (fs.existsSync(out)) return serve();
+        const src = findRawVideo(sessDir);
+        if (!src) return json(res, 404, { error: 'no raw video' });
+        const tmp = path.join(sessDir, 'raw_thumb.tmp.jpg');
+        return execFile(FFMPEG, ['-y', '-ss', '3', '-i', src, '-frames:v', '1', '-vf', 'scale=360:-2', '-q:v', '5', tmp], err => {
+          try { if (!err && fs.existsSync(tmp)) fs.renameSync(tmp, out); else fs.existsSync(tmp) && fs.unlinkSync(tmp); } catch {}
+          if (err || !fs.existsSync(out)) return json(res, 500, { error: 'ffmpeg failed' });
+          serve();
+        });
+      }
     }
     // POST /api/campaigns — create session from brief+sources (v3 Campaign tab)
     // body { brief, sources[] } -> output/sessions/<ts>/campaign_brief.json + session_data.json skeleton
@@ -3050,20 +4145,17 @@ print(json.dumps(out))`;
       return;
     }
 
-    // legacy standalone pages -> redirect to single-page hash routes
-    const LEGACY_REDIRECT = {
-      '/create.html': '/#create',
-      '/tasks.html': '/#task',
-      '/dependencies.html': '/#dependencies',
-      '/settings.html': '/#settings',
-    };
-    if (LEGACY_REDIRECT[p]) { res.writeHead(302, { Location: LEGACY_REDIRECT[p] }); return res.end(); }
-    if (p === '/session.html') { const sid = u.searchParams.get('id'); res.writeHead(302, { Location: sid ? '/#session/' + encodeURIComponent(sid) : '/#sesi' }); return res.end(); }
-    if (p === '/detail.html') { const s2 = u.searchParams.get('session'), c2 = u.searchParams.get('clip'); res.writeHead(302, { Location: (s2 && c2) ? '/#detail/' + encodeURIComponent(s2) + '/' + encodeURIComponent(c2) : '/#sesi' }); return res.end(); }
+    // multi-page standalone (OpusClip-style): tiap tab = 1 file HTML
+    const CLIPPER_PAGES = ['/', '/index.html', '/campaign.html', '/task.html', '/settings.html', '/create.html', '/session.html', '/hermes.html'];
+    // compat lama -> halaman baru (bukan hash)
+    if (p === '/tasks.html') { res.writeHead(302, { Location: '/task.html' }); return res.end(); }
+    if (p === '/dependencies.html') { res.writeHead(302, { Location: '/settings.html' }); return res.end(); }
+    if (p === '/detail.html') { const s2 = u.searchParams.get('session') || u.searchParams.get('id'), c2 = u.searchParams.get('clip'); res.writeHead(302, { Location: '/session.html' + (s2 ? '?id=' + encodeURIComponent(s2) + (c2 ? '&clip=' + encodeURIComponent(c2) : '') : '') }); return res.end(); }
 
     // inject widget disk ke sidebar semua halaman HTML (tanpa merubah file HTML)
-    // single-page: only / and /index.html serve index.html; standalone html files removed
+    // multi-page: / dan 7 standalone pages serve file masing-masing, 404 bila tidak ada
     let fp = path.join(PUBLIC, p === '/' ? 'index.html' : p);
+    if (p !== '/' && p.endsWith('.html') && !CLIPPER_PAGES.includes(p) && !p.includes('login.html')) return json(res, 404, { error: 'not found' });
     if ((p === '/' || /\.html$/.test(p)) && !p.includes('login.html')) {
       getDiskStats().then(st => {
         if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) return json(res, 404, { error: 'not found' });

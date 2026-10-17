@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Regenerate highlights untuk sesi yang sudah ada.
 Usage: refind_highlights.py <session_id> <num_clips|0> <result_file>
-Result JSON: {ok, count?, error?}: highlights ditulis ulang ke session_data.json sesi tsb."""
+Result JSON: {ok, count?, error?}: highlights ditulis ulang ke session_data.json sesi tsb.
+Satu URL satu sesi: find jalan di workdir isolasi (<sesi>/_refind_tmp) agar
+tidak bikin folder ganda output/sessions/<video_id>."""
 import sys
 import json
+import shutil
 import traceback
 from pathlib import Path
 
@@ -36,14 +39,42 @@ def main():
 
     debug_log(f"[progress] Refind start (overall: 0.0%)", flush=True)
     debug_log(f"[refind] URL={url} num_clips={num}", flush=True)
-    sd = core.find_highlights_only(url, num, progress_callback=_progress_cb)
+    workdir = sess_dir / "_refind_tmp"
+    workdir.mkdir(parents=True, exist_ok=True)
+    sd = core.find_highlights_only(url, num, session_dir=workdir, progress_callback=_progress_cb)
     highlights = sd.get("highlights") or []
     if not highlights:
         raise RuntimeError("AI tidak menemukan highlight dari video ini.")
     highlights.sort(key=lambda h: h.get("virality_score", 0) or 0, reverse=True)
 
-    # ponytail: folder sesi baru buatan find_highlights_only dibiarkan (berisi srt segar);
-    # kalau jadi sampah, tambahkan cleanup di sini.
+    try:
+        dst_dir = sess_dir / "_temp"
+        if not list(dst_dir.glob("source.*.srt")):
+            cands = sorted(workdir.glob("source.*.srt"))
+            if cands:
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cands[0], dst_dir / cands[0].name)
+    except Exception:
+        pass
+    try:
+        shutil.rmtree(workdir)
+    except Exception:
+        pass
+    try:
+        from utils.helpers import extract_video_id
+        vid = extract_video_id(url)
+        if vid and vid != SID:
+            stray = Path(APP_DIR) / "output" / "sessions" / vid
+            if stray.is_dir() and stray.resolve() != sess_dir.resolve():
+                sdf2 = stray / "session_data.json"
+                if sdf2.exists() and json.loads(sdf2.read_text(encoding="utf-8")).get("url") == url:
+                    if not (stray / "campaign_brief.json").exists():
+                        clips = stray / "clips"
+                        if not (clips.is_dir() and any(clips.iterdir())):
+                            shutil.rmtree(stray)
+                            debug_log(f"[refind] folder ganda {vid} dihapus.", flush=True)
+    except Exception as e:
+        debug_log(f"[refind] cleanup stray gagal: {e}", flush=True)
     data["highlights"] = highlights
     data["status"] = "highlights_ready"
     data["video_info"] = sd.get("video_info") or data.get("video_info") or data.get("video_info")

@@ -197,9 +197,10 @@ class DownloadMixin:
                     return str(landscape_file), None, {"title": "Cached Video", "channel": "Cached"}
 
             # GDrive: langsung rclone/gdown (primary) - lebih reliable daripada yt-dlp untuk file & folder private/public
+            url = self._normalize_gdrive_url(url)
             if self._is_gdrive_url(url):
                 # jika folder, expand via gdown --json dulu lalu coba download file videonya
-                is_folder = bool(re.search(r'/drive/folders/', str(url or ''), re.I))
+                is_folder = self._is_gdrive_folder(url)
                 if is_folder:
                     self.log(f"  GDrive folder terdeteksi - expand via gdown --json ...")
                     gurls = self._expand_gdrive_folder(url)
@@ -281,6 +282,19 @@ class DownloadMixin:
         def _is_gdrive_url(self, url: str) -> bool:
             try:
                 return bool(re.search(r'drive\.google\.com|docs\.google\.com', str(url or ''), re.I))
+            except Exception:
+                return False
+
+        def _normalize_gdrive_url(self, url: str) -> str:
+            """/drive/u/<n>/folders/<id> -> /drive/folders/<id> (gdown --json & deteksi butuh format kanonis)."""
+            try:
+                return re.sub(r'(drive\.google\.com/drive)(/u/\d+)?(/folders/)', r'\1\3', str(url or ''), flags=re.I)
+            except Exception:
+                return url
+
+        def _is_gdrive_folder(self, url: str) -> bool:
+            try:
+                return bool(re.search(r'/folders/', str(url or ''), re.I))
             except Exception:
                 return False
 
@@ -375,6 +389,13 @@ class DownloadMixin:
                                 opts2['remote_components'] = ['ejs:github']
                         except Exception:
                             pass
+                        # TikTok: impersonate biar cek info ga 403
+                        if 'tiktok.com' in (url or ''):
+                            try:
+                                from yt_dlp.networking.impersonate import ImpersonateTarget as _IT
+                                opts2['impersonate'] = _IT('chrome')
+                            except Exception:
+                                pass
                         with _yt2.YoutubeDL(opts2) as ydl2:
                             info2 = ydl2.extract_info(url, download=False)
                             sz2 = info2.get('filesize') or info2.get('filesize_approx')
@@ -560,6 +581,7 @@ class DownloadMixin:
 
         def _expand_gdrive_folder(self, folder_url: str) -> list:
             """Expand GDrive folder via gdown --json -> list uc?id=... video urls (pref mp4)."""
+            folder_url = self._normalize_gdrive_url(folder_url)
             try:
                 import subprocess as _sp, json as _js
                 py = sys.executable
@@ -740,6 +762,7 @@ class DownloadMixin:
             cookies_locations = [
                 Path("cookies.txt"),  # Current directory
                 app_dir / "cookies.txt",  # App directory
+                Path("/root/auto-clipper-v2/cookies.txt"),  # v2 fallback (ada cookies TikTok)
             ]
         
             cookies_path = None
@@ -754,143 +777,191 @@ class DownloadMixin:
                 self.log(f"  Using cookies from: {cookies_path}")
             else:
                 self.log("  No cookies provided, downloading publicly...")
-        
-            # Single download attempt (no browser cookies fallback)
-            last_error = None
-            try:
-                self.log(f"  Starting download...")
-            
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    # First get video info
-                    self.log("  Fetching video info...")
-                    info = ydl.extract_info(url, download=False)
-                
-                    if info:
-                        video_info = {
-                            "title": info.get("title", ""),
-                            "description": (info.get("description", "") or "")[:2000],
-                            "channel": info.get("channel", ""),
-                            "duration": float(info.get("duration") or 0),
-                        }
-                        self.log(f"  Title: {video_info['title'][:50]}...")
-                
-                    # Now download
-                    if self.subtitle_language and self.subtitle_language != "none":
-                        self.log(f"  Downloading video with {self.subtitle_language} subtitle...")
-                    else:
-                        self.log(f"  Downloading video (no subtitle, AI transcription mode)...")
-                    ydl.download([url])
-            
-                self.log(self.colorize("  ✓ Download successful!", "download"))
-                
-            except Exception as e:
-                last_error = str(e)
-                self.log(f"  ✗ Failed: {last_error[:100]}")
-                # GDrive fallback via rclone/gdown/requests (t1) jika yt-dlp gagal
-                if self._is_gdrive_url(url):
-                    self.log("  yt-dlp gagal untuk GDrive, coba fallback rclone/gdown ...")
-                    fb_path = self.temp_dir / "source.mp4"
-                    # bersihkan file 0-byte sisa yt-dlp biar fallback bisa tulis
-                    try:
-                        if fb_path.exists() and fb_path.stat().st_size < 1024:
-                            fb_path.unlink()
-                    except Exception:
-                        pass
-                    if self._try_download_gdrive_fallback(url, fb_path):
-                        # fallback sukses - buat video_info minimal jika belum ada
-                        if not video_info or not video_info.get("title"):
-                            fid = self._extract_gdrive_id(url) or "gdrive"
-                            video_info = {"title": f"GDrive {fid[:8]}", "channel": "Google Drive", "duration": 0, "description": ""}
-                        # cari file aktual (fallback menulis source.mp4)
-                        actual = None
-                        for cand in [fb_path, self.temp_dir / "source.mkv", self.temp_dir / "source.webm"]:
-                            if cand.exists() and cand.stat().st_size > 1024:
-                                actual = cand
-                                break
-                        if actual is None:
-                            # cari source.* apapun
-                            cands = list(self.temp_dir.glob("source.*"))
-                            cands = [c for c in cands if c.is_file() and c.stat().st_size > 1024 and c.suffix not in ('.srt','.vtt')]
-                            if cands:
-                                actual = sorted(cands, key=lambda p: p.stat().st_size, reverse=True)[0]
-                        if actual:
-                            video_path = actual
-                            srt_path = self.temp_dir / f"source.{self.subtitle_language}.srt"
-                            if not srt_path.exists():
-                                avail = list(self.temp_dir.glob("source.*.srt"))
-                                srt_path = avail[0] if avail else None
-                            if srt_path:
-                                srt_path = self._relocate_srt(srt_path)
-                            self.log(self.colorize(f"  Fallback GDrive sukses -> {actual.name} ({self._human_bytes(actual.stat().st_size)})", "download"))
-                            return str(actual), str(srt_path) if srt_path else None, video_info
 
-                # Provide helpful error message for common issues
-                if "403" in last_error or "Forbidden" in last_error:
-                    raise Exception(
-                        "❌ ERROR: YouTube menolak akses (HTTP 403 Forbidden)\n\n"
-                        "PENYEBAB:\n"
-                        "• Cookies sudah EXPIRED (biasanya 1-2 minggu)\n"
-                        "• Cookies tidak lengkap atau tidak valid\n"
-                        "• Browser tidak login ke YouTube saat export cookies\n\n"
-                        "SOLUSI:\n"
-                        "1. Buka youtube.com di browser\n"
-                        "2. PASTIKAN sudah LOGIN ke akun YouTube/Google\n"
-                        "3. Export cookies BARU menggunakan extension:\n"
-                        "   - Chrome/Edge: 'Get cookies.txt LOCALLY'\n"
-                        "   - Firefox: 'cookies.txt'\n"
-                        "4. Upload cookies.txt yang baru di halaman Home\n\n"
-                        "📖 Lihat COOKIES.md untuk panduan lengkap"
-                    )
-                elif "downloaded file is empty" in last_error.lower() or "file is empty" in last_error.lower():
-                    raise Exception(
-                        "❌ ERROR: File video kosong (0 bytes)\n\n"
-                        "PENYEBAB:\n"
-                        "• YouTube mendeteksi aktivitas BOT\n"
-                        "• Cookies tidak cukup kuat untuk akses video content\n"
-                        "• Video mungkin memiliki proteksi khusus\n\n"
-                        "SOLUSI:\n"
-                        "1. Buka browser INCOGNITO/PRIVATE mode\n"
-                        "2. Buka youtube.com dan LOGIN ke akun Google\n"
-                        "3. Tonton 2-3 video LENGKAP (bukan skip)\n"
-                        "4. Buka video yang ingin di-download, tonton sebentar\n"
-                        "5. Export cookies BARU dengan extension:\n"
-                        "   - Chrome/Edge: 'Get cookies.txt LOCALLY'\n"
-                        "   - Firefox: 'cookies.txt'\n"
-                        "6. Upload cookies.txt yang baru\n\n"
-                        "💡 TIP: Gunakan akun yang aktif menonton YouTube\n"
-                        "📖 Lihat COOKIES.md untuk panduan lengkap"
-                    )
-                elif "Sign in to confirm" in last_error or "bot" in last_error.lower():
-                    raise Exception(
-                        "❌ ERROR: YouTube meminta verifikasi bot\n\n"
-                        "PENYEBAB:\n"
-                        "• Cookies sudah tidak valid\n"
-                        "• YouTube mendeteksi aktivitas mencurigakan\n\n"
-                        "SOLUSI:\n"
-                        "1. Buka youtube.com di browser INCOGNITO/PRIVATE\n"
-                        "2. Login ke akun YouTube/Google\n"
-                        "3. Tonton 1-2 video untuk 'warm up' akun\n"
-                        "4. Export cookies baru\n"
-                        "5. Upload cookies.txt yang baru\n\n"
-                        "📖 Lihat COOKIES.md untuk panduan lengkap"
-                    )
-                elif "Unexpected response from webpage request" in last_error or "webpage request" in last_error.lower():
-                    raise Exception(
-                        "❌ ERROR: TikTok memblokir permintaan (WAF challenge)\n\n"
-                        "PENYEBAB:\n"
-                        "• TikTok memaksa halaman tantangan (challenge) yang tidak bisa diselesaikan yt-dlp\n"
-                        "• IP/region lo bisa diblokir oleh TikTok\n"
-                        "• Cookies login TikTok (sessionid) belum ada/expired\n\n"
-                        "SOLUSI:\n"
-                        "1. Gunakan VPN - ganti region/IP sering langsung berhasil\n"
-                        "2. Export ulang cookies TikTok saat LOGIN & membuka halaman video di browser,\n"
-                        "   pastikan ada `sessionid`/`sid_tt` (bukan cuma `tt_csrf_token`)\n"
-                        "3. Upload cookies TikTok yang fresh via `/cookies`\n"
-                        "4. Jika masih gagal, coba video TikTok lain atau tunggu update yt-dlp\n\n"
-                        "🐛 Bug ini sedang dibahas di yt-dlp issue #15418 (status: aktif/belum fix)."
-                    )
-                else:
-                    raise Exception(f"Download failed!\n\n{last_error}")
+            # TikTok: impersonate chrome via curl_cffi biar ga 403 (samakan dgn _download_full_video)
+            if 'tiktok.com' in (url or ''):
+                try:
+                    from yt_dlp.networking.impersonate import ImpersonateTarget
+                    from yt_dlp import YoutubeDL as _YDLc
+                    _tmp = _YDLc({'quiet': True, 'no_warnings': True})
+                    if not _tmp._impersonate_target_available(ImpersonateTarget('chrome')):
+                        raise Exception('impersonate not available')
+                    ydl_opts['impersonate'] = ImpersonateTarget('chrome')
+                    self.log(f"  TikTok impersonate: chrome via curl_cffi")
+                except Exception as _imp_pre:
+                    if 'impersonate' in ydl_opts:
+                        ydl_opts.pop('impersonate', None)
+                    self.log(f"  TikTok impersonate skip ({str(_imp_pre)[:120]}), pakai tanpa impersonate")
+        
+            # TikTok: bersihkan query tracking (?is_from_webapp, sender_device) - bikin 403 flaky
+            if 'tiktok.com' in (url or ''):
+                try:
+                    import re as _re2
+                    _m = _re2.search(r'(https?://(?:www\.)?tiktok\.com/@[^/]+/video/\d+)', url)
+                    if _m and _m.group(1) != url:
+                        self.log(f"  TikTok URL dibersihkan -> {_m.group(1)[-50:]}")
+                        url = _m.group(1)
+                except Exception:
+                    pass
+
+            # Download dengan retry khusus TikTok 403 flaky (3x, jeda 5s/10s)
+            _max_try = 3 if 'tiktok.com' in (url or '') else 1
+            last_error = None
+            for _attempt in range(1, _max_try + 1):
+                try:
+                    if _max_try > 1:
+                        self.log(f"  Percobaan {_attempt}/{_max_try}...")
+                    self.log(f"  Starting download...")
+            
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        # First get video info
+                        self.log("  Fetching video info...")
+                        info = ydl.extract_info(url, download=False)
+                
+                        if info:
+                            video_info = {
+                                "title": info.get("title", ""),
+                                "description": (info.get("description", "") or "")[:2000],
+                                "channel": info.get("channel", ""),
+                                "duration": float(info.get("duration") or 0),
+                            }
+                            self.log(f"  Title: {video_info['title'][:50]}...")
+                
+                        # Now download
+                        if self.subtitle_language and self.subtitle_language != "none":
+                            self.log(f"  Downloading video with {self.subtitle_language} subtitle...")
+                        else:
+                            self.log(f"  Downloading video (no subtitle, AI transcription mode)...")
+                        ydl.download([url])
+            
+                    self.log(self.colorize("  ✓ Download successful!", "download"))
+                    break
+                
+                except Exception as e:
+                    last_error = str(e)
+                    self.log(f"  ✗ Failed: {last_error[:100]}")
+                    if 'tiktok.com' in (url or '') and ('403' in last_error or 'Forbidden' in last_error) and _attempt < _max_try:
+                        _wait = 8 * _attempt
+                        self.log(f"  TikTok 403 sementara (attempt {_attempt}/{_max_try}), jeda {_wait}s lalu retry ...")
+                        import time as _tm
+                        _tm.sleep(_wait)
+                        continue
+                    # GDrive fallback via rclone/gdown/requests (t1) jika yt-dlp gagal
+                    if self._is_gdrive_url(url):
+                        self.log("  yt-dlp gagal untuk GDrive, coba fallback rclone/gdown ...")
+                        fb_path = self.temp_dir / "source.mp4"
+                        # bersihkan file 0-byte sisa yt-dlp biar fallback bisa tulis
+                        try:
+                            if fb_path.exists() and fb_path.stat().st_size < 1024:
+                                fb_path.unlink()
+                        except Exception:
+                            pass
+                        if self._try_download_gdrive_fallback(url, fb_path):
+                            # fallback sukses - buat video_info minimal jika belum ada
+                            if not video_info or not video_info.get("title"):
+                                fid = self._extract_gdrive_id(url) or "gdrive"
+                                video_info = {"title": f"GDrive {fid[:8]}", "channel": "Google Drive", "duration": 0, "description": ""}
+                            # cari file aktual (fallback menulis source.mp4)
+                            actual = None
+                            for cand in [fb_path, self.temp_dir / "source.mkv", self.temp_dir / "source.webm"]:
+                                if cand.exists() and cand.stat().st_size > 1024:
+                                    actual = cand
+                                    break
+                            if actual is None:
+                                # cari source.* apapun
+                                cands = list(self.temp_dir.glob("source.*"))
+                                cands = [c for c in cands if c.is_file() and c.stat().st_size > 1024 and c.suffix not in ('.srt','.vtt')]
+                                if cands:
+                                    actual = sorted(cands, key=lambda p: p.stat().st_size, reverse=True)[0]
+                            if actual:
+                                video_path = actual
+                                srt_path = self.temp_dir / f"source.{self.subtitle_language}.srt"
+                                if not srt_path.exists():
+                                    avail = list(self.temp_dir.glob("source.*.srt"))
+                                    srt_path = avail[0] if avail else None
+                                if srt_path:
+                                    srt_path = self._relocate_srt(srt_path)
+                                self.log(self.colorize(f"  Fallback GDrive sukses -> {actual.name} ({self._human_bytes(actual.stat().st_size)})", "download"))
+                                return str(actual), str(srt_path) if srt_path else None, video_info
+
+                    # Provide helpful error message for common issues
+                    if "403" in last_error or "Forbidden" in last_error:
+                        if 'tiktok.com' in (url or ''):
+                            raise Exception(
+                                "❌ ERROR: TikTok menolak akses (HTTP 403 Forbidden)\n\n"
+                                "PENYEBAB:\n"
+                                "• TikTok WAF memblokir request (sering sementara/fluktuatif)\n"
+                                "• Tanpa impersonate + cookies valid, request gampang ditolak\n\n"
+                                "SOLUSI:\n"
+                                "1. Coba lagi 1-2x — blokir TikTok sering lepas sendiri\n"
+                                "2. Pastikan cookies TikTok fresh (login tiktok.com, ada sessionid/sid_tt)\n"
+                                "3. Kalau konsisten gagal, pakai URL YouTube/GDrive saja\n"
+                            )
+                        raise Exception(
+                            "❌ ERROR: YouTube menolak akses (HTTP 403 Forbidden)\n\n"
+                            "PENYEBAB:\n"
+                            "• Cookies sudah EXPIRED (biasanya 1-2 minggu)\n"
+                            "• Cookies tidak lengkap atau tidak valid\n"
+                            "• Browser tidak login ke YouTube saat export cookies\n\n"
+                            "SOLUSI:\n"
+                            "1. Buka youtube.com di browser\n"
+                            "2. PASTIKAN sudah LOGIN ke akun YouTube/Google\n"
+                            "3. Export cookies BARU menggunakan extension:\n"
+                            "   - Chrome/Edge: 'Get cookies.txt LOCALLY'\n"
+                            "   - Firefox: 'cookies.txt'\n"
+                            "4. Upload cookies.txt yang baru di halaman Home\n\n"
+                            "📖 Lihat COOKIES.md untuk panduan lengkap"
+                        )
+                    elif "downloaded file is empty" in last_error.lower() or "file is empty" in last_error.lower():
+                        raise Exception(
+                            "❌ ERROR: File video kosong (0 bytes)\n\n"
+                            "PENYEBAB:\n"
+                            "• YouTube mendeteksi aktivitas BOT\n"
+                            "• Cookies tidak cukup kuat untuk akses video content\n"
+                            "• Video mungkin memiliki proteksi khusus\n\n"
+                            "SOLUSI:\n"
+                            "1. Buka browser INCOGNITO/PRIVATE mode\n"
+                            "2. Buka youtube.com dan LOGIN ke akun Google\n"
+                            "3. Tonton 2-3 video LENGKAP (bukan skip)\n"
+                            "4. Buka video yang ingin di-download, tonton sebentar\n"
+                            "5. Export cookies BARU dengan extension:\n"
+                            "   - Chrome/Edge: 'Get cookies.txt LOCALLY'\n"
+                            "   - Firefox: 'cookies.txt'\n"
+                            "6. Upload cookies.txt yang baru\n\n"
+                            "💡 TIP: Gunakan akun yang aktif menonton YouTube\n"
+                            "📖 Lihat COOKIES.md untuk panduan lengkap"
+                        )
+                    elif "Sign in to confirm" in last_error or "bot" in last_error.lower():
+                        raise Exception(
+                            "❌ ERROR: YouTube meminta verifikasi bot\n\n"
+                            "PENYEBAB:\n"
+                            "• Cookies sudah tidak valid\n"
+                            "• YouTube mendeteksi aktivitas mencurigakan\n\n"
+                            "SOLUSI:\n"
+                            "1. Buka youtube.com di browser INCOGNITO/PRIVATE\n"
+                            "2. Login ke akun YouTube/Google\n"
+                            "3. Tonton 1-2 video untuk 'warm up' akun\n"
+                            "4. Export cookies baru\n"
+                            "5. Upload cookies.txt yang baru\n\n"
+                            "📖 Lihat COOKIES.md untuk panduan lengkap"
+                        )
+                    elif "Unexpected response from webpage request" in last_error or "webpage request" in last_error.lower():
+                        raise Exception(
+                            "❌ ERROR: TikTok memblokir permintaan (WAF challenge)\n\n"
+                            "PENYEBAB:\n"
+                            "• TikTok memaksa halaman tantangan (challenge) yang tidak bisa diselesaikan yt-dlp\n"
+                            "• IP/region lo bisa diblokir oleh TikTok\n"
+                            "• Cookies login TikTok (sessionid) belum ada/expired\n\n"
+                            "SOLUSI:\n"
+                            "1. Gunakan VPN - ganti region/IP sering langsung berhasil\n"
+                            "2. Export ulang cookies TikTok saat LOGIN & membuka halaman video di browser,\n"
+                            "   pastikan ada `sessionid`/`sid_tt` (bukan cuma `tt_csrf_token`)\n"
+                            "3. Upload cookies TikTok yang fresh via `/cookies`\n"
+                            "4. Jika masih gagal, coba video TikTok lain atau tunggu update yt-dlp\n\n"
+                            "🐛 Bug ini sedang dibahas di yt-dlp issue #15418 (status: aktif/belum fix)."
+                        )
+                    else:
+                        raise Exception(f"Download failed!\n\n{last_error}")
         
             video_path = self.temp_dir / "source.mp4"
             srt_path = self.temp_dir / f"source.{self.subtitle_language}.srt"
@@ -1495,7 +1566,7 @@ class DownloadMixin:
             if self._is_gdrive_url(url):
                 # jika folder, expand dulu ambil 1 file
                 try:
-                    if '/drive/folders/' in url:
+                    if self._is_gdrive_folder(url):
                         gurls = self._expand_gdrive_folder(url)
                         if gurls:
                             for gurl in gurls:
@@ -2243,7 +2314,7 @@ class DownloadMixin:
                 dur = (e_sec - s_sec) if (e_sec > s_sec) else 60
                 tmp_full = str(pathlib.Path(output_path).parent / f"_full_gdrive_{pathlib.Path(output_path).stem}.mp4")
                 # jika folder, expand
-                if '/drive/folders/' in url:
+                if self._is_gdrive_folder(url):
                     gurls = self._expand_gdrive_folder(url)
                     picked = None
                     for gurl in gurls:

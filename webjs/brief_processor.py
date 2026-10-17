@@ -56,6 +56,11 @@ def download_brief_pdf(url: str, dest: Path):
         debug_log(f"[brief] pdf download gagal {url[:80]} {e}")
         return None
 
+def _no_hook_text(brief_text: str) -> str:
+    """Brief tanpa baris konteks hook (batas hook X-Y detik bukan durasi klip)."""
+    return re.sub(r"[^\n]*hook[^\n]*", " ", brief_text, flags=re.I)
+
+
 def call_llm_extract(brief_text: str, cfg):
     prov = (cfg.get("ai_providers") or {}).get("highlight_finder") or {}
     api_key = prov.get("api_key") or cfg.get("api_key") or ""
@@ -73,8 +78,8 @@ def call_llm_extract(brief_text: str, cfg):
             "OUTPUT HARUS JSON VALID TANPA TEKS LAIN, format:\n"
             "{\n"
             '  "duration_min": 15,\n'
-            '  "duration_max": 30,\n'
-            '  "duration_target": 25,\n'
+            '  "duration_max": 90,\n'
+            '  "duration_target": 52,\n'
             '  "hashtags_required": ["#tagWajib1", "#tagWajib2"],\n'
             '  "hashtags_suggested": ["#relevan1", "#relevan2", "#relevan3"],\n'
             '  "hook_wajib": "kalimat hook yang wajib ada di clip / null jika tidak ada",\n'
@@ -86,7 +91,8 @@ def call_llm_extract(brief_text: str, cfg):
             '  "summary": "ringkasan 1 kalimat isi brief"\n'
             "}\n\n"
             "ATURAN:\n"
-            "- duration ambil dari brief (misal '15-30 detik', '60-90 detik'). Jika tidak disebut, default 15-30.\n"
+            "- duration ambil dari brief (misal '15-30 detik', '60-90 detik'). Jika tidak disebut eksplisit, default min 15 max 90.\n"
+            "- 'Maksimal durasi hook: N detik' = batas HOOK/TITLE 3 detik pertama, BUKAN batas durasi klip. Jangan jadikan duration_max.\n"
             "- hashtags_required = hashtag yang WAJIB ada di brief (tanpa duplikat, pakai #). hashtags_suggested = tambah 2-3 hashtag relevan yang tidak ada di brief tapi masih nyambung niche (jangan halu brand lain).\n"
             "- hook_wajib = kalimat/keyword yang brief suruh wajib tampilkan (misal 'pintunya selalu terbuka'). Jika tidak ada, null.\n"
             "- music_query = jika brief suruh pakai backsound tertentu (misal 'pakai sound tiktok X' atau 'backsound ceria'), tulis query-nya. Jika tidak ada, null.\n"
@@ -159,6 +165,32 @@ def call_llm_extract(brief_text: str, cfg):
         for k in ("hashtags_required", "hashtags_suggested"):
             if isinstance(j.get(k), list):
                 j[k] = [("#" + x.lstrip("#")) if x and not x.startswith("#") else x for x in j[k] if isinstance(x, str) and x.strip()]
+        # Validasi silang vs brief mentah: LLM kadang halusinasi (misal durasi
+        # 12-15 saat brief cuma bilang "minimal 15 detik"). Jika durasi LLM
+        # tidak didukung angka di brief, pakai fallback regex yang deterministik.
+        try:
+            _fb = fallback_regex(brief_text)
+            _dm, _dx = int(j.get("duration_min") or 0), int(j.get("duration_max") or 0)
+            if not (10 <= _dm <= 180 and 10 <= _dx <= 180 and _dm <= _dx):
+                raise ValueError("durasi LLM di luar rentang wajar")
+            # Batas bawah durasi hampir selalu eksplisit di brief ("minimal 15",
+            # "15-30 detik") -> wajib muncul angkanya. Batas atas boleh default
+            # umum (30/60/90/120) bila brief cuma sebut minimal.
+            _nums = [int(n) for n in re.findall(r"\d+", _no_hook_text(brief_text))]
+            if _dm not in _nums:
+                raise ValueError(f"duration_min LLM ({_dm}) tidak ada di brief")
+            if _dx not in _nums and _dx not in (30, 60, 90, 120):
+                raise ValueError(f"duration_max LLM ({_dx}) tidak ada di brief")
+            # hook/music halusinasi: brief tanpa kata hook/backsound tapi LLM isi
+            _low = brief_text.lower()
+            if j.get("hook_wajib") and "hook" not in _low:
+                j["hook_wajib"] = None
+            if (j.get("music_query") or j.get("music_url")) and not re.search(r"backsound|sound|musik|lagu|audio", _low):
+                j["music_query"] = None
+                j["music_url"] = None
+        except (ValueError, TypeError) as _ve:
+            debug_log(f"[brief] LLM failed validation ({_ve}), pakai fallback regex")
+            j = _fb
         debug_log(f"[brief] LLM extracted ok hashtags={j.get('hashtags_required')}")
         return j
     except Exception as e:
@@ -169,21 +201,42 @@ def call_llm_extract(brief_text: str, cfg):
 def fallback_regex(brief_text: str) -> dict:
     hashtags = re.findall(r"#\w+", brief_text)
     hashtags = list(dict.fromkeys(hashtags))[:6]
-    dur_min, dur_max = 15, 30
-    m = re.search(r"(\d+)\s*[-–]\s*(\d+)\s*(detik|second|s\b)", brief_text, re.I)
+    dur_min, dur_max = 15, 90
+    # Hilangkan kalimat konteks hook agar "maksimal 3-7 detik" (batas hook)
+    # tidak dikira batas durasi klip.
+    _no_hook = re.sub(r"[^\n]*hook[^\n]*", " ", brief_text, flags=re.I)
+    m = re.search(r"(\d+)\s*[-–]\s*(\d+)\s*(detik|second|s\b)", _no_hook, re.I)
     if m:
         try:
             dur_min = int(m.group(1)); dur_max = int(m.group(2))
         except:
             pass
     else:
-        m2 = re.search(r"durasi\s*(\d+)\s*(detik|second)", brief_text, re.I)
-        if m2:
-            dur_max = int(m2.group(1)); dur_min = max(12, dur_max - 15)
+        # "minimal X detik" = batas bawah durasi (cek dulu, sebelum pola
+        # "durasi ... X" generik ikut menangkap "Durasi video minimal 15 detik").
+        m_min = re.search(r"minimal\s*(\d+)\s*(detik|second)", _no_hook, re.I)
+        if m_min:
+            try:
+                dur_min = int(m_min.group(1)); dur_max = max(dur_min + 15, 90)
+            except:
+                pass
         else:
-            m3 = re.search(r"minimal\s*(\d+)\s*detik", brief_text, re.I)
-            if m3:
-                dur_min = int(m3.group(1)); dur_max = max(dur_min + 15, 30)
+            m_max = re.search(r"maks(?:imal|imum)?\s*[^\d\n]{0,20}?(\d+)\s*(detik|second)", _no_hook, re.I)
+            if m_max:
+                try:
+                    dur_max = int(m_max.group(1)); dur_min = 15 if dur_max >= 30 else max(10, dur_max - 10)
+                except:
+                    pass
+            else:
+                m2 = re.search(r"durasi[^\n]{0,40}?(\d+)\s*(detik|second)", _no_hook, re.I)
+                if m2:
+                    try:
+                        dur_max = int(m2.group(1)); dur_min = max(12, dur_max - 15)
+                    except:
+                        pass
+    # Guard: durasi klip TikTok wajar 10-180 detik; di luar itu = salah parse -> default
+    if not (10 <= dur_min <= 180 and 10 <= dur_max <= 180 and dur_min <= dur_max):
+        dur_min, dur_max = 15, 90
     # hashtags_suggested: tambah 2-3 relevan jika LLM gagal
     # ambil keyword judul + niche film/movie secara heuristik
     suggested = []
@@ -214,26 +267,43 @@ def fallback_regex(brief_text: str) -> dict:
                 music_url = u.strip(".,)")
                 break
     if not music_url:
-        m_music = re.search(r"(backsound|sound\s*tiktok|lagu)\s*[:\-]?\s*([^\n]{5,60})", brief_text, re.I)
+        m_music = re.search(r"(backsound|sound\s*tiktok|musik|lagu)\s*[:\-]?\s*([^\n]{5,60})", brief_text, re.I)
         if m_music:
-            q = m_music.group(2).strip()
-            if len(q) > 4 and "http" not in q.lower():
-                music_query = q[:60].strip(" .,")
-    # hook_wajib heuristik: cari frase wajib
+            q = m_music.group(2).strip().strip(" .,;)\"'")
+            low_q = q.lower()
+            # Abaikan hasil tangkapan konteks larangan/contoh ("akun lagu, dll")
+            # yang bukan instruksi backsound.
+            if (len(q) > 4 and "http" not in low_q
+                    and not re.search(r"\b(dll|dsb|dst|dll\)|dilarang|jangan|tidak boleh|wajib|harus)\b", low_q)
+                    and not re.match(r"^[,).\-–]+$", q)):
+                music_query = q[:60].strip(" .,;)\"'")
+                if len(music_query) < 5:
+                    music_query = None
+    # hook_wajib heuristik: hanya jika brief MEWAJIBKAN kalimat/keyword hook
+    # tertentu ("wajib tampilkan ...", "hook wajib ..."). Sekedar "boleh pakai
+    # hook" = izin, bukan hook wajib -> null.
     hook_wajib = None
-    m_hook = re.search(r"(hook|wajib.*tampilkan|pintunya selalu terbuka|wajib.*hook)[^\n]{0,80}", brief_text, re.I)
+    m_hook = re.search(r"(hook\s*wajib[^.\n]{5,120}|wajib[^.\n]{0,40}hook[^.\n]{5,120}|wajib\s*(tampilkan|tulis|ucapkan|sebutkan)[^.\n]{5,120})", brief_text, re.I)
     if m_hook:
         hook_wajib = m_hook.group(0).strip()[:120]
         if len(hook_wajib) < 8:
             hook_wajib = None
+    # larangan: kumpulkan baris "dilarang ..." (maks 6, ringkas per butir)
+    larangan = []
+    for lm in re.finditer(r"[\"“”']?\s*(dilarang[^.\n]{5,140})", brief_text, re.I):
+        item = re.sub(r"\s+", " ", lm.group(1).strip().strip(" .,;)\"'"))[:140]
+        if len(item) >= 10 and item.lower() not in [x.lower() for x in larangan]:
+            larangan.append(item)
+        if len(larangan) >= 6:
+            break
     return {
         "duration_min": dur_min,
         "duration_max": dur_max,
         "duration_target": (dur_min + dur_max)//2,
-        "hashtags_required": hashtags[:4],
+        "hashtags_required": hashtags[:6],
         "hashtags_suggested": suggested[:3],
         "hook_wajib": hook_wajib,
-        "larangan": [],
+        "larangan": larangan,
         "music_query": music_query,
         "music_url": music_url,
         "subtitle_style": None,
@@ -259,7 +329,27 @@ def main():
         print(json.dumps({"ok": False, "error": f"read brief failed {e}"}, ensure_ascii=False))
         sys.exit(1)
     file_brief_url = brief_data.get("file_brief_url") or ""
+    # Konten format: gabung description + brief_cta/narasi/dos/donts + tags
+    # agar LLM/regex tetap melihat instruksi walau tanpa PDF.
     description = brief_data.get("description") or ""
+    _extra_parts = []
+    for _k in ("brief_narasi", "brief_cta", "brief_elemen_wajib", "brief_caption_wajib"):
+        _v = (brief_data.get(_k) or "").strip()
+        if _v:
+            _extra_parts.append(_v)
+    for _k in ("brief_dos", "brief_donts"):
+        _v = brief_data.get(_k) or []
+        if isinstance(_v, list):
+            _v = [str(x).strip() for x in _v if str(x).strip()]
+            if _v:
+                _extra_parts.append("; ".join(_v))
+        elif isinstance(_v, str) and _v.strip():
+            _extra_parts.append(_v.strip())
+    _tags = brief_data.get("tags") or brief_data.get("hashtags") or []
+    if isinstance(_tags, list) and _tags:
+        _extra_parts.append(" ".join(str(t) for t in _tags if str(t).strip()))
+    if _extra_parts:
+        description = (description.strip() + "\n" + "\n".join(_extra_parts)).strip()
     brief_text = ""
     pdf_path = session_dir / "_temp" / "brief.pdf"
     if file_brief_url and file_brief_url.startswith("http"):
@@ -291,8 +381,11 @@ def main():
         ai_json["_fallback"] = False
     ai_json["brief_text"] = brief_text[:6000]
     ai_json["brief_source"] = "pdf" if (pdf_path.exists() and len(brief_text) > 100 and file_brief_url) else "description"
-    ai_json["campaign_id"] = brief_data.get("campaign_id") or brief_data.get("public_id")
+    ai_json["campaign_id"] = brief_data.get("campaign_id") or brief_data.get("public_id") or brief_data.get("slug")
     ai_json["campaign_title"] = brief_data.get("title","")
+    # passthrough agar chain campaign tetap punya bahan walau brief Konten tanpa file_brief_url
+    ai_json["source"] = brief_data.get("source") or "ternakklip"
+    ai_json["source_links"] = brief_data.get("source_links") or []
     out_path = session_dir / "ai_brief.json"
     try:
         out_path.write_text(json.dumps(ai_json, indent=2, ensure_ascii=False), encoding="utf-8")
