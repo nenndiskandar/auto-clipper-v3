@@ -1,4 +1,4 @@
-# Auto Clipper v3
+# Iskan Clipper v3
 
 AI-first video short generator: YouTube / GDrive / TikTok sound jadi klip portrait 9:16 siap upload (TikTok, Reels, Shorts). Stack sama kayak v2 (Python engine + Node webjs), tapi lebih banyak step yang dikerjain AI.
 
@@ -31,14 +31,14 @@ AI-first video short generator: YouTube / GDrive / TikTok sound jadi klip portra
 ```bash
 python -m venv venv && venv/bin/pip install -r requirements.txt
 cp config.example.json config.json  # isi api_key + telegram_bot_token
-PORT=3006 node webjs/server.v3.js    # atau systemctl start autoclipper-v3
+PORT=3006 node webjs/server.v3.js    # atau systemctl start iskan-clipper
 # buka http://localhost:3006 (auth password) atau https://clip.nendi.web.id
 ```
 
 ### Systemd
 
 ```bash
-systemctl restart autoclipper-v3  # unit: /etc/systemd/system/autoclipper-v3.service
+systemctl restart iskan-clipper  # unit: /etc/systemd/system/iskan-clipper.service
 curl -s http://localhost:3006/api/me  # {"id":"local"}
 ```
 
